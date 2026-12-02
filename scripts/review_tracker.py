@@ -523,6 +523,7 @@ def cmd_list(args: argparse.Namespace, home: Path) -> int:
             if int(t.get("level", 0)) == 0 or (t.get("nextReviewAt") and t["nextReviewAt"] <= today_iso)
         )
         open_m = sum(1 for m in mistakes if m.get("status") != "resolved")
+        profile_file = sdir / "profile.md"
         items.append(
             {
                 "slug": st.get("slug", sdir.name),
@@ -532,6 +533,8 @@ def cmd_list(args: argparse.Namespace, home: Path) -> int:
                 "avgMastery": round(avg, 2),
                 "dueTopics": due_cnt,
                 "openMistakes": open_m,
+                "hasProfile": profile_file.is_file(),
+                "profilePath": str(profile_file) if profile_file.is_file() else None,
                 "updatedAt": st.get("updatedAt", ""),
                 "dir": str(sdir),
             }
@@ -544,9 +547,10 @@ def cmd_list(args: argparse.Namespace, home: Path) -> int:
         return 0
     print(f"Study Home: {home}\n")
     for it in items:
+        prof = f" | profile={it['profilePath']}" if it["hasProfile"] else ""
         print(
             f"- {it['slug']} ({it['title']}) | mode={it['mode']} | topics={it['topics']} "
-            f"| avg={it['avgMastery']:.2f}/5 | due={it['dueTopics']} | open_mistakes={it['openMistakes']}"
+            f"| avg={it['avgMastery']:.2f}/5 | due={it['dueTopics']} | open_mistakes={it['openMistakes']}{prof}"
         )
     return 0
 
@@ -563,6 +567,7 @@ def cmd_status(args: argparse.Namespace, home: Path) -> int:
     ]
     open_mistakes = [m for m in mistakes if m.get("status") != "resolved"]
     dist = {str(lvl): sum(1 for t in topics if int(t.get("level", 0)) == lvl) for lvl in range(6)}
+    profile_file = sdir / "profile.md"
 
     payload = {
         "slug": st["slug"],
@@ -571,6 +576,8 @@ def cmd_status(args: argparse.Namespace, home: Path) -> int:
         "goal": st.get("goal", ""),
         "deadline": st.get("deadline", ""),
         "dir": str(sdir),
+        "hasProfile": profile_file.is_file(),
+        "profilePath": str(profile_file) if profile_file.is_file() else None,
         "topicCount": len(topics),
         "avgMastery": round(avg, 2),
         "distribution": dist,
@@ -585,6 +592,8 @@ def cmd_status(args: argparse.Namespace, home: Path) -> int:
     print(f"# {payload['title']} (`{payload['slug']}`)")
     print(f"Mode: {payload['mode']} | Goal: {payload['goal'] or '(none)'} | Deadline: {payload['deadline'] or '(none)'}")
     print(f"Dir: {sdir}")
+    if payload["hasProfile"]:
+        print(f"Profile (MUST READ BEFORE TEACHING): {payload['profilePath']}")
     print(f"Topics: {payload['topicCount']} | Avg Mastery: {payload['avgMastery']:.2f}/5 | Due today: {len(due_topics)} | Open mistakes: {len(open_mistakes)}")
     if due_topics:
         print("\nDue Topics:")

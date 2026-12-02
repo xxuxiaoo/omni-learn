@@ -362,5 +362,24 @@ class ReviewTrackerTests(unittest.TestCase):
         self.assertEqual(home_path, (Path.home() / ".omni-learn").resolve())
 
 
+    def test_subject_profile_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = {"OMNI_LEARN_HOME": td}
+            r_init = run_cli(TRACKER_SCRIPT, ["init", "econ-101", "--title", "Microeconomics"], env=env)
+            self.assertEqual(r_init.returncode, 0, r_init.stderr)
+            profile_file = Path(td) / "econ-101" / "profile.md"
+            profile_file.write_text("# Custom Profile\nFocus on equilibrium derivation.\n", encoding="utf-8")
+
+            r_list = run_cli(TRACKER_SCRIPT, ["list", "--json"], env=env)
+            self.assertEqual(r_list.returncode, 0, r_list.stderr)
+            subj = json.loads(r_list.stdout)["subjects"][0]
+            self.assertTrue(subj["hasProfile"])
+            self.assertEqual(Path(subj["profilePath"]).resolve(), profile_file.resolve())
+
+            r_status = run_cli(TRACKER_SCRIPT, ["status", "econ-101", "--json"], env=env)
+            self.assertEqual(r_status.returncode, 0, r_status.stderr)
+            self.assertTrue(json.loads(r_status.stdout)["hasProfile"])
+
+
 if __name__ == "__main__":
     unittest.main()
