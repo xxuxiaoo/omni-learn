@@ -168,18 +168,21 @@ def render_map_md(state: dict[str, Any]) -> str:
     for mod, items in by_module.items():
         lines.append(f"## {mod}")
         lines.append("")
-        lines.append("| 知识点 | 掌握度 | 复习次数 | 上次复习 | 下次复习 | 关键要点 |")
-        lines.append("| --- | --- | --- | --- | --- | --- |")
+        lines.append("| 知识点 | 掌握度 | 复习次数 | 上次复习 | 下次复习 | 关键要点 | 细节卡片 |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
         for t in items:
             lvl = int(t.get("level", 0))
             label = MASTERY_LABELS.get(lvl, str(lvl))
+            note_rel = t.get("noteFile") or ""
+            note_cell = f"[查看](./{note_rel})" if note_rel else "-"
             lines.append(
                 f"| {_md_escape_cell(t.get('topic', ''))} "
                 f"| `{lvl}/5` {label} "
                 f"| {t.get('reviewCount', 0)} "
                 f"| {t.get('lastReviewedAt') or '-'} "
                 f"| {t.get('nextReviewAt') or '-'} "
-                f"| {_md_escape_cell(t.get('notes', ''))} |"
+                f"| {_md_escape_cell(t.get('notes', ''))} "
+                f"| {note_cell} |"
             )
         lines.append("")
 
@@ -813,6 +816,192 @@ def cmd_due(args: argparse.Namespace, home: Path) -> int:
     return 0
 
 
+def _resolve_note_path(sdir: Path, note_slug: str) -> tuple[str, Path]:
+    validate_slug(note_slug)
+    notes_dir = (sdir / "notes").resolve()
+    target = (notes_dir / f"{note_slug}.md").resolve()
+    try:
+        target.relative_to(notes_dir)
+    except ValueError as exc:
+        raise ValueError(f"Note slug '{note_slug}' escapes notes directory.") from exc
+    return f"notes/{note_slug}.md", target
+
+
+def _next_auto_note_slug(sdir: Path, state: dict[str, Any]) -> str:
+    used: set[str] = set()
+    for t in state.get("topics", []):
+        nf = t.get("noteFile") or ""
+        if nf.startswith("notes/") and nf.endswith(".md"):
+            used.add(nf[len("notes/") : -3])
+    notes_dir = sdir / "notes"
+    if notes_dir.is_dir():
+        for p in notes_dir.glob("*.md"):
+            used.add(p.stem)
+    idx = 1
+    while f"note-{idx:03d}" in used:
+        idx += 1
+    return f"note-{idx:03d}"
+
+
+def render_detail_card_md(
+    state: dict[str, Any],
+    topic_name: str,
+    today: dt.date,
+    essence: str,
+    definition: str,
+    derivation: str,
+    source: str,
+    boundary: str,
+) -> str:
+    lines = [
+        f"# 细节卡片：{topic_name}",
+        "",
+        f"- **所属科目**：{state.get('title', state['slug'])} (`{state['slug']}`)",
+        f"- **更新日期**：`{today.isoformat()}`",
+        f"- **原著 / 源码出处**：{source or '（待补充）'}",
+        "",
+        "## 一句话本质",
+        "",
+        essence.strip(),
+        "",
+        "## 精确术语与公式定义",
+        "",
+        (definition.strip() if definition.strip() else "（待补充）"),
+        "",
+        "## 关键推导与运作机制",
+        "",
+        (derivation.strip() if derivation.strip() else "（待补充）"),
+        "",
+        "## 易混边界与反例",
+        "",
+        (boundary.strip() if boundary.strip() else "（待补充）"),
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def cmd_save_note(args: argparse.Namespace, home: Path) -> int:
+    today = parse_date(args.today)
+    sdir, st = load_state(home, args.slug)
+    topic_name = args.topic.strip()
+    if not topic_name:
+        print("--topic cannot be empty.", file=sys.stderr)
+        return 1
+
+    topics = st.setdefault("topics", [])
+    existing = None
+    for t in topics:
+        if t.get("topic", "").strip().lower() == topic_name.lower():
+            existing = t
+            break
+
+    if args.note_slug:
+        note_slug = validate_slug(args.note_slug.strip())
+    elif existing and existing.get("noteFile", "").startswith("notes/") and existing["noteFile"].endswith(".md"):
+        note_slug = existing["noteFile"][len("notes/") : -3]
+    else:
+        note_slug = _next_auto_note_slug(sdir, st)
+
+    note_rel, note_abs = _resolve_note_path(sdir, note_slug)
+    card_md = render_detail_card_md(
+        state=st,
+        topic_name=topic_name,
+        today=today,
+        essence=args.essence,
+        definition=args.definition or "",
+        derivation=args.derivation or "",
+        source=args.source or "",
+        boundary=args.boundary or "",
+    )
+    atomic_write_text(note_abs, card_md)
+
+    if existing is None:
+        existing = {
+            "module": (args.module or "通用模块").strip(),
+            "topic": topic_name,
+            "level": 1,
+            "reviewCount": 1,
+            "lastReviewedAt": today.isoformat(),
+            "nextReviewAt": compute_next_review(1, today, None, 1),
+            "notes": args.essence.strip()[:160],
+            "source": (args.source or "").strip(),
+            "noteFile": note_rel,
+        }
+        topics.append(existing)
+    else:
+        existing["noteFile"] = note_rel
+        if args.source and not existing.get("source"):
+            existing["source"] = args.source.strip()
+        if not existing.get("notes"):
+            existing["notes"] = args.essence.strip()[:160]
+
+    st.setdefault("logs", []).append(
+        {
+            "date": today.isoformat(),
+            "summary": f"Saved detail note card '{note_rel}' for '{topic_name}'",
+        }
+    )
+    save_and_render(sdir, st, today)
+
+    payload = {"slug": st["slug"], "topic": topic_name, "noteFile": note_rel, "path": str(note_abs)}
+    if args.as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"Saved detail note card for '{topic_name}' -> {note_abs}")
+    return 0
+
+
+def cmd_read_note(args: argparse.Namespace, home: Path) -> int:
+    sdir, st = load_state(home, args.slug)
+    query = args.query.strip()
+    if not query:
+        print("Note query cannot be empty.", file=sys.stderr)
+        return 1
+
+    note_rel = None
+    matched_topic = None
+    for t in st.get("topics", []):
+        nf = t.get("noteFile") or ""
+        if t.get("topic", "").strip().lower() == query.lower() or nf in (query, f"notes/{query}.md"):
+            matched_topic = t.get("topic")
+            note_rel = nf
+            break
+
+    if not note_rel:
+        # Allow direct valid note slug lookup
+        try:
+            note_rel, _ = _resolve_note_path(sdir, query)
+        except ValueError:
+            pass
+
+    if not note_rel or not note_rel.startswith("notes/") or not note_rel.endswith(".md"):
+        raise FileNotFoundError(f"Detail note card matching '{query}' not found in '{args.slug}'.")
+
+    note_slug = note_rel[len("notes/") : -3]
+    note_rel, note_abs = _resolve_note_path(sdir, note_slug)
+    if not note_abs.is_file():
+        raise FileNotFoundError(f"Detail note file missing: {note_abs}")
+
+    content = note_abs.read_text(encoding="utf-8")
+    if args.as_json:
+        print(
+            json.dumps(
+                {
+                    "slug": st["slug"],
+                    "topic": matched_topic or note_slug,
+                    "noteFile": note_rel,
+                    "path": str(note_abs),
+                    "content": content,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        print(content)
+    return 0
+
+
 def cmd_export_html(args: argparse.Namespace, home: Path) -> int:
     today = parse_date(args.today)
     sdir, st = load_state(home, args.slug)
@@ -891,6 +1080,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--today", default=None, help="Override current date (YYYY-MM-DD).")
     p_export.add_argument("--json", action="store_true", dest="as_json")
 
+    p_snote = sub.add_parser("save-note", help="Save or update a high-density detail note card for a topic.")
+    p_snote.add_argument("slug")
+    p_snote.add_argument("--topic", required=True, help="Topic name.")
+    p_snote.add_argument("--note-slug", default="", help="Optional ASCII slug for notes/<note-slug>.md.")
+    p_snote.add_argument("--module", default="", help="Optional module name if topic does not exist yet.")
+    p_snote.add_argument("--essence", required=True, help="One-sentence core intuition/essence.")
+    p_snote.add_argument("--definition", default="", help="Exact terminology, definitions, or formulas.")
+    p_snote.add_argument("--derivation", default="", help="Step-by-step derivation or mechanism.")
+    p_snote.add_argument("--source", default="", help="Primary text chapter, paper section, or source file anchor.")
+    p_snote.add_argument("--boundary", default="", help="Common misconceptions, edge cases, or school boundaries.")
+    p_snote.add_argument("--today", default=None, help="Override current date (YYYY-MM-DD).")
+    p_snote.add_argument("--json", action="store_true", dest="as_json")
+
+    p_rnote = sub.add_parser("read-note", help="Read a saved detail note card by topic name or note slug.")
+    p_rnote.add_argument("slug")
+    p_rnote.add_argument("query", help="Topic name or note slug.")
+    p_rnote.add_argument("--json", action="store_true", dest="as_json")
+
     return parser
 
 
@@ -909,6 +1116,8 @@ def main(argv: list[str] | None = None) -> int:
         "resolve-mistake": cmd_resolve_mistake,
         "due": cmd_due,
         "export-html": cmd_export_html,
+        "save-note": cmd_save_note,
+        "read-note": cmd_read_note,
     }
     try:
         return handlers[args.command](args, home)

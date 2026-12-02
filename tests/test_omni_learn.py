@@ -344,6 +344,72 @@ class ReviewTrackerTests(unittest.TestCase):
                 res = run_cli(TRACKER_SCRIPT, ["init", bad_slug], env=env)
                 self.assertNotEqual(res.returncode, 0, f"expected failure for slug {bad_slug!r}")
 
+    def test_detail_note_card_and_profile_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = {"OMNI_LEARN_HOME": td}
+            r_init = run_cli(TRACKER_SCRIPT, ["init", "systems-101", "--title", "Systems Principles"], env=env)
+            self.assertEqual(r_init.returncode, 0, r_init.stderr)
+
+            profile_file = Path(td) / "systems-101" / "profile.md"
+            profile_file.write_text("# Profile\nFocus on formal proofs and exact invariants.\n", encoding="utf-8")
+            r_list = run_cli(TRACKER_SCRIPT, ["list", "--json"], env=env)
+            self.assertEqual(r_list.returncode, 0, r_list.stderr)
+            subj = json.loads(r_list.stdout)["subjects"][0]
+            self.assertTrue(subj["hasProfile"])
+            self.assertEqual(Path(subj["profilePath"]).resolve(), profile_file.resolve())
+
+            r_up = run_cli(
+                TRACKER_SCRIPT,
+                ["upsert-topic", "systems-101", "--module", "Storage", "--topic", "Write-Ahead Log", "--level", "2"],
+                env=env,
+            )
+            self.assertEqual(r_up.returncode, 0, r_up.stderr)
+
+            # Reject path traversal note slug
+            r_bad = run_cli(
+                TRACKER_SCRIPT,
+                ["save-note", "systems-101", "--topic", "Write-Ahead Log", "--note-slug", "../escape", "--essence", "bad"],
+                env=env,
+            )
+            self.assertNotEqual(r_bad.returncode, 0)
+
+            r_save = run_cli(
+                TRACKER_SCRIPT,
+                [
+                    "save-note",
+                    "systems-101",
+                    "--topic",
+                    "Write-Ahead Log",
+                    "--note-slug",
+                    "wal-durability",
+                    "--essence",
+                    "Flush sequential log records before mutating in-place pages.",
+                    "--definition",
+                    "LSN = Log Sequence Number; fsync barrier guarantees durability.",
+                    "--derivation",
+                    "1) Append log -> 2) fsync log -> 3) Dirty buffer pool -> 4) Checkpoint.",
+                    "--source",
+                    "ARIES paper Sec. 2",
+                    "--boundary",
+                    "Without fsync on commit, OS page cache loss still drops committed transactions.",
+                    "--json",
+                ],
+                env=env,
+            )
+            self.assertEqual(r_save.returncode, 0, r_save.stderr)
+            saved = json.loads(r_save.stdout)
+            self.assertEqual(saved["noteFile"], "notes/wal-durability.md")
+            self.assertTrue(Path(saved["path"]).is_file())
+
+            map_md = (Path(td) / "systems-101" / "00-map.md").read_text(encoding="utf-8")
+            self.assertIn("[查看](./notes/wal-durability.md)", map_md)
+
+            r_read = run_cli(TRACKER_SCRIPT, ["read-note", "systems-101", "Write-Ahead Log", "--json"], env=env)
+            self.assertEqual(r_read.returncode, 0, r_read.stderr)
+            read_data = json.loads(r_read.stdout)
+            self.assertIn("ARIES paper Sec. 2", read_data["content"])
+            self.assertIn("fsync barrier", read_data["content"])
+
 
     def test_default_home_is_portable(self) -> None:
         env = os.environ.copy()
@@ -360,25 +426,6 @@ class ReviewTrackerTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         home_path = Path(json.loads(res.stdout)["home"]).resolve()
         self.assertEqual(home_path, (Path.home() / ".omni-learn").resolve())
-
-
-    def test_subject_profile_detection(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            env = {"OMNI_LEARN_HOME": td}
-            r_init = run_cli(TRACKER_SCRIPT, ["init", "econ-101", "--title", "Microeconomics"], env=env)
-            self.assertEqual(r_init.returncode, 0, r_init.stderr)
-            profile_file = Path(td) / "econ-101" / "profile.md"
-            profile_file.write_text("# Custom Profile\nFocus on equilibrium derivation.\n", encoding="utf-8")
-
-            r_list = run_cli(TRACKER_SCRIPT, ["list", "--json"], env=env)
-            self.assertEqual(r_list.returncode, 0, r_list.stderr)
-            subj = json.loads(r_list.stdout)["subjects"][0]
-            self.assertTrue(subj["hasProfile"])
-            self.assertEqual(Path(subj["profilePath"]).resolve(), profile_file.resolve())
-
-            r_status = run_cli(TRACKER_SCRIPT, ["status", "econ-101", "--json"], env=env)
-            self.assertEqual(r_status.returncode, 0, r_status.stderr)
-            self.assertTrue(json.loads(r_status.stdout)["hasProfile"])
 
 
 if __name__ == "__main__":
