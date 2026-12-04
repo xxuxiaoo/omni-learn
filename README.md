@@ -1,34 +1,31 @@
-# Omni-Learn
+# Omni-Learn (v1.5.0)
 
-> 一个「控宽不阉深」、集百家之长的通用 AI 可视化深度学习与评审答辩 Agent Skill（零强制第三方依赖，适配 Antigravity / Claude Code / Codex CLI / Cursor）。
+**白盒扎实、顺人性的全能深度学习工作台插件（Antigravity Plugin + MCP App + Skill）**
 
-**Omni-Learn** 将 **控宽不阉深三阶脚手架**、**卡壳三态精准诊断**、**Vibe Learning 轻巧分步白板**、**科目专属设定档（`profile.md`）**、**高密度细节卡片（`notes/*.md`）** 与 **0–5 级错题间隔重复**融为单一按需触发的 Skill——既做到轻松起步不累眼，更确保学懂真细节、留住真本事。
+告别「看懂即忘」「术语空降看不懂」「纯聊天追问几轮就迷路」「传统背卡堆满逾期让人弃坑」——Omni-Learn 把**严谨平实的说明书级白盒教学**、**图文双编码记忆**、**划词调用栈（速解 / 深挖）**与**低阻力防偷懒输出和温和遗忘曲线**整合进一个清爽的双栏工作台。
 
 ---
 
-## 核心特性
+## 核心特性（v1.5.0）
 
-### 1. 控宽不阉深的教学内核
-- **控宽度，绝不阉深度**：每轮严格只啃 **1 个**核心知识点（绝不一次连砸 5–7 个陌生高阶术语），但对这 1 个点必须走完 **「一阶直觉破冰 → 二阶强制回挂真术语/公式/原著/源码细节 → 三阶脱稿实战验收」**，严禁停在浅显大白话故事就收摊。
-- **卡壳三态精准诊断**：遇到学习者卡壳时先列 2–4 个前置零件精准定位，再分态施策——**不会（缺前置）**就记 `level 0` 暂停主线逐颗补透；**记不太清（遗忘）**就给提示促主动回忆再照细节卡片补漏；**不够透彻（停表层）**就反向升维深挖完整推导与极端反例，绝不一喊不懂就把真知识全删掉。
-- **轻巧分步白板图（Vibe-Learning 级）**：遵循 [visual-whiteboard.md](./references/visual-whiteboard.md)，用 3–6 个核心元素和 `data-step` 逐步翻页 SVG + 黄色聚焦环（支持 `← / →` 键盘切换）或单滑块动态模拟器一眼讲清机制，拒绝“20 节点高压蜘蛛网”和“文字灰框假图表”。
-- **科目专属设定档（`profile.md`）**：每个科目目录支持可选的 `profile.md`（自定义理论口径、流派划界、必读原著与个人偏好），开课前自动检测并优先遵守，通用 Skill 与个人定制彻底解耦。
-- **高密度细节卡片（`notes/*.md`）+ 0–5 级间隔重复**：每吃透 1 个核心点自动调用 `save-note` 沉淀“一句话本质 + 精确定义/公式 + 关键推导 + 原著/源码锚点 + 易混边界”，链接到 `00-map.md`，彻底解决“学过就忘、细节留不住”。
-- **立足原件防幻觉**：内置零依赖提取脚本，直接解析本地 `.docx` / `.pptx` / `.md` / 源码目录（有 PyMuPDF/pypdf 时支持 `.pdf`）。
-
-### 2. 五种通用学习模式（按需加载，不占多余上下文）
-
-| 模式 | 适用场景 | 对应手册 |
-| --- | --- | --- |
-| **A. 单点三阶速通** | 既快懂直觉又落回真定义/边界的单个概念或原理 | [SKILL.md](./SKILL.md) + [visual-whiteboard.md](./references/visual-whiteboard.md) |
-| **B. 经典原典与理论精读** | 哲学、社科、历史、经管、法学等理论体系与原著 | [mode-theory.md](./references/mode-theory.md) |
-| **C. 技术课程与实战消化** | 系统原理、编程框架、网络协议、课程笔记、长篇技术文章与代码排错 | [mode-tech-practice.md](./references/mode-tech-practice.md) |
-| **D. 项目/论文反向吃透与答辩压测** | 吃透本地论文/PPT/源码，三向对照定位盲区，三轮评委模拟追问与 30 秒话术打磨 | [mode-project-defense.md](./references/mode-project-defense.md) |
-| **E. 计划、细节沉淀与间隔复习** | 细节卡片沉淀、`level 0` 待补前置队列、0–5 级严格判分与可打印讲义导出 | [study-memory.md](./references/study-memory.md) |
-
-### 3. 零强制依赖脚本工具箱（Python 3.9+ 标准库）
-- `scripts/extract_doc.py`：纯标准库解析 `.docx`（标题/正文/表格，自动去重 TOC）、`.pptx`（按页码数值排序 + 演讲者备注）、`.md` / `.tex` / 常见语言源码符号大纲与目录清单；若环境安装了 `pymupdf`（`fitz`）或 `pypdf` 则自动支持 `.pdf`。
-- `scripts/review_tracker.py`：原子写入 `state.json`，自动检测各科目 `profile.md`，支持 `save-note` / `read-note` 沉淀与读取高密度细节卡片，自动生成 `00-map.md`、`01-plan.md`、`02-mistakes.md` 及零外部 CDN 可打印 HTML 讲义。
+1. **先列学习阶梯（`roadmap`），由你选起点**
+   * 新开复杂大主题时，先按依赖关系由底层到顶层列出完整学习阶梯，自动标绿本地档案中已掌握的层级，点选「从这层开始学」直达最需要补的那一步。
+2. **先行词表 + 平实说明书语风（零空降生词）**
+   * 每节开篇用 `prereqTerms` 一句话先交代本节首次用到的底层词汇；正文采用平实、精准、无跳步的说明书推导（严禁爽文腔、电报缩写与替代性比喻），支持在科目专属 `profile.md` 中自定义理论立场、分析方法与**严格零比喻模式**。
+3. **先正文讲透、再配清晰结构图 + 易混概念对照表**
+   * 默认先顺畅读懂文字机制，再通过可分步演进的 `<svg>` 结构图锁死记忆（一键可切换「置顶对照」）；遇到相近概念或流派区分时自动呈现多维对照表（`contrastTable`）。
+4. **长段划词调用栈：原地「旁白速解」与「追根深挖」**
+   * 支持划选任意短词或整段文字（最多 1200 字），气泡精准贴在首行正上方、不跳滚动条：
+     * **💬 旁白速解**：不打断主线，原地弹出紧凑小卡片 3–5 句大白话讲透；
+     * **🔎 追根深挖**：单开一节完整白盒深挖页并挂载顶部面包屑，学透一键弹回上一层；
+     * **本地 0 Token 自动同步**：AI 落盘新深挖页或新旁白后，右侧工作台自动秒级刷新切入，无需手动重开。
+5. **治懒双闭环：30 秒微输出通关 + 开课前 60 秒轻热身**
+   * **30 秒微输出通关关**：每课底部内嵌 1 道极低启动阻力的小输出（一句话拆解 / 抓虫挑错 / 条件变式），通过才升熟练度；提供诚实的「先记欠账，稍后再补」退路（不升熟练度并标为待验证）。
+   * **开课前 60 秒轻热身 + 今日轻刷 3 张 + 温和遗忘曲线**：把复习无缝嵌进开课前 2–3 张关联热身卡；采用无上限动态稳定度与 Orbit 温和回退算法，老熟卡遗忘不再暴力清零。
+6. **XMind 级多级思维导图 & 知识大纲**
+   * 支持任意深度的多级学科知识树；独立无限画布引擎支持左键防选字拖拽、鼠标指针中心滚轮缩放（30%–250%）、分支折叠/展开保持视角、点击节点原地浮卡与 **真 100% 视口全屏交互**。
+7. **原著 / 论文 / PPT / 源码划词精读 & 离线讲义导出**
+   * 顶栏「📄 精读」入口支持直接粘贴段落或载入本地 `.pdf` / `.docx` / `.pptx` / `.md` / 代码目录切片精读；复习区支持 0 耗额离线刷卡、错题隔离与双版式（精简速查 / 完整图解）可打印 HTML/PDF 讲义导出。
 
 ---
 
@@ -36,99 +33,74 @@
 
 ```text
 omni-learn/
-├── SKILL.md                          # 核心入口、控宽不阉深规则与五模式路由
-├── references/
-│   ├── visual-whiteboard.md          # 轻巧分步白板 SVG、单滑块模拟与双图纠偏规范
-│   ├── mode-theory.md                # 经典原典与理论精读手册
-│   ├── mode-tech-practice.md         # 技术课程与实战消化手册
-│   ├── mode-project-defense.md       # 项目/论文吃透与三轮答辩压测手册
-│   └── study-memory.md               # 档案结构（含 profile.md 与 notes/）、掌握度与复习规范
-├── scripts/
-│   ├── extract_doc.py                # 零依赖本地文档/PPT/代码/目录提取器
-│   └── review_tracker.py             # 掌握度、细节卡片、错题本、间隔复习与 HTML 讲义导出
-├── tests/
-│   └── test_omni_learn.py            # 自动化单元测试（Python unittest）
-├── LICENSE
-└── README.md
+├── plugin.json                 # Antigravity 插件清单
+├── mcp_config.json             # MCP App 服务配置（默认数据落盘到 ~/.omni-learn）
+├── package.json                # Node 依赖与构建/测试脚本
+├── mcp-server/                 # 零耗额持久化引擎、MCP Server、导图生成、讲义导出与单测
+│   ├── server.mjs
+│   ├── store.mjs
+│   ├── summary-map.mjs
+│   ├── exporter.mjs
+│   ├── doc-bridge.mjs
+│   └── tests/
+├── ui/                         # 单文件自包含 MCP App 前端工作台与无限画布引擎
+│   ├── src/
+│   ├── build.mjs
+│   └── dist/app.html
+└── skills/omni-learn/          # 通用白盒学习教练 Skill、分场景手册与 Python 工具脚本
+    ├── SKILL.md
+    ├── references/
+    ├── scripts/
+    └── tests/
 ```
 
 ---
 
-## 快速安装
+## 快速安装与使用
 
-### Antigravity
-将本仓库克隆到全局技能目录即可自动按需激活（无需在对话中点名技能名）：
+### 方式一：作为 Antigravity 完整插件安装（推荐，含右侧工作台）
 
-```bash
-git clone https://github.com/xxuxiaoo/omni-learn.git ~/.gemini/config/skills/omni-learn
-```
+1. 将本仓库克隆到你的 Antigravity 插件目录（例如 `~/.gemini/config/plugins/omni-learn`）：
+   ```bash
+   git clone https://github.com/xxuxiaoo/omni-learn.git ~/.gemini/config/plugins/omni-learn
+   cd ~/.gemini/config/plugins/omni-learn
+   npm install
+   npm run build:ui
+   ```
+2. 默认学习档案存放在 `~/.omni-learn/<subject-slug>/`。如需自定义目录，可在环境变量或 `mcp_config.json` 的 `env` 中设置 `OMNI_LEARN_HOME`。
+3. 启用插件后，直接在对话中说：
+   * 「我想系统学习分布式共识算法，先给我列一条学习阶梯」
+   * 「教教我 HTTP/2 多路复用的底层机制」
+   * 「帮我用精读模式吃透这篇本地论文，然后做模拟答辩压测」
 
-> Windows PowerShell 对应路径为 `%USERPROFILE%\.gemini\config\skills\omni-learn`。
+### 方式二：仅使用 Skill（任意支持 Agent Skills 的客户端）
 
-### Claude Code / Codex CLI / Cursor
-将本仓库放到对应宿主约定的 `skills/omni-learn/` 目录（例如 `~/.claude/skills/omni-learn` 或项目的 `.agents/skills/omni-learn`）。
+将 `skills/omni-learn/` 复制到客户端的 skills 目录即可使用全部教学流程与 `scripts/review_tracker.py` / `scripts/extract_doc.py` 命令行工具。
 
----
+### 自定义科目设定档（可选 `profile.md`）
 
-## 本地学习档案与 CLI 用法
-
-默认学习档案存放在 `~/.omni-learn/<slug>/`，可通过环境变量 `OMNI_LEARN_HOME` 或 `--home` 自定义（推荐将该纯文本目录接入你自己的私有 Git 仓库自动备份）。
-
-> **自定义某科目的专属口径/风格**：只需在 `<OMNI_LEARN_HOME>/<slug>/profile.md` 写下你希望本科目遵循的分析框架、流派边界、必读原著或节奏偏好，开课前会自动读取并优先遵守。
-
-```bash
-# 1. 解剖本地论文、PPT 或项目目录（先看结构大纲）
-python scripts/extract_doc.py ./my-paper-dir --outline-only
-python scripts/extract_doc.py ./slides.pptx --max-chars 16000
-
-# 2. 初始化学习科目 / 查看已建档科目（含 profile.md 检测）
-python scripts/review_tracker.py init distributed-systems \
-  --title "分布式系统原理" \
-  --mode tech \
-  --goal "吃透共识算法与容错边界" \
-  --deadline 2026-12-31
-python scripts/review_tracker.py list
-
-# 3. 更新知识点掌握度（0–5 级，0 = 待补前置；自动计算下次复习日期）
-python scripts/review_tracker.py upsert-topic distributed-systems \
-  --module "共识算法" \
-  --topic "Raft 领导者选举" \
-  --level 3 \
-  --notes "需区分任期号单调性与日志完整性限制"
-
-# 4. 沉淀与读取高密度细节卡片（notes/<note-slug>.md，自动链接到 00-map.md）
-python scripts/review_tracker.py save-note distributed-systems \
-  --topic "Raft 领导者选举" \
-  --note-slug "raft-leader-election" \
-  --essence "通过随机超时和日志新旧比较，保证每任最多选出 1 位包含全部已提交日志的领导者。" \
-  --definition "Term（任期号单调递增）；RequestVote RPC（携带 lastLogTerm 与 lastLogIndex）。" \
-  --derivation "1) Follower 超时变 Candidate 且 term+1；2) 多数派投票；3) 候选人日志必须至少与投票者一样新。" \
-  --source "Ongaro & Ousterhout, Raft Paper Sec. 5.2 & 5.4.1" \
-  --boundary "仅凭任期号高不能当选，日志不够新会被拒绝投票。"
-python scripts/review_tracker.py read-note distributed-systems "Raft 领导者选举"
-
-# 5. 登记错题 / 答辩防雷点 & 查看今日到期复习项
-python scripts/review_tracker.py add-mistake distributed-systems \
-  --topic "Raft 日志提交" \
-  --kind boundary \
-  --gap "误以为旧任期日志只要复制到多数节点就能直接提交" \
-  --fix "领导者只能通过提交当前任期日志间接提交旧任期日志（图 8 安全性）"
-python scripts/review_tracker.py due
-
-# 6. 导出零依赖可打印讲义/错题本 HTML（浏览器 Ctrl+P 即可存为 PDF）
-python scripts/review_tracker.py export-html distributed-systems
-```
+在任意科目目录（例如 `~/.omni-learn/my-subject/profile.md`）中写入该学科专属的理论视角、原著范围、零比喻禁令或分析框架，每次开课时工作台都会自动读取并最高优先级遵守。
 
 ---
 
-## 运行自测
+## 本地开发与验证
 
 ```bash
-python -m unittest discover -s tests -v
+# 重新打包单文件 MCP App UI
+npm run build:ui
+
+# 运行 Node 单元测试（持久化、遗忘曲线、学习阶梯、微输出、画布数学与 MCP 协议）
+npm test
+
+# 运行 Python 文档提取与档案跟踪测试
+python -m unittest discover -s skills/omni-learn/tests -p "test_*.py" -v
+
+# 运行真实无头 Chrome 端到端 UI 交互测试（需本机安装 Google Chrome）
+node mcp-server/tests/browser-ui-check.mjs
 ```
 
 ---
 
 ## License
 
-[MIT](./LICENSE)
+MIT License — 详见 [LICENSE](./LICENSE)。

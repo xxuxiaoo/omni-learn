@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "studio": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/mcp-server/server.mjs"
+      ],
+      "env": {
+        "OMNI_LEARN_PLUGIN_DATA": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

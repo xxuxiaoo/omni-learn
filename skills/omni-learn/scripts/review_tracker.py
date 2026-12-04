@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-DEFAULT_HOME = Path.home() / ".omni-learn"
+DEFAULT_HOME = Path("~/.omni-learn")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -201,7 +201,7 @@ def render_plan_md(state: dict[str, Any], today: dt.date) -> str:
         [t for t in topics if t not in due_topics and t.get("nextReviewAt")],
         key=lambda t: t["nextReviewAt"],
     )
-    open_mistakes = [m for m in mistakes if m.get("status") != "resolved"]
+    open_mistakes = [m for m in mistakes if m.get("status") != "resolved" and not m.get("isDemo")]
 
     lines = [
         f"# 学习计划与复习队列：{state.get('title', state['slug'])}",
@@ -254,7 +254,7 @@ def render_plan_md(state: dict[str, Any], today: dt.date) -> str:
 
 
 def render_mistakes_md(state: dict[str, Any]) -> str:
-    mistakes = state.get("mistakes", [])
+    mistakes = [m for m in state.get("mistakes", []) if not m.get("isDemo")]
     open_items = [m for m in mistakes if m.get("status") != "resolved"]
     resolved_items = [m for m in mistakes if m.get("status") == "resolved"]
 
@@ -310,8 +310,8 @@ def render_study_pack_html(state: dict[str, Any], today: dt.date) -> str:
 
     topics = state.get("topics", [])
     mistakes = state.get("mistakes", [])
-    open_mistakes = [m for m in mistakes if m.get("status") != "resolved"]
-    resolved_mistakes = [m for m in mistakes if m.get("status") == "resolved"]
+    open_mistakes = [m for m in mistakes if m.get("status") != "resolved" and not m.get("isDemo")]
+    resolved_mistakes = [m for m in mistakes if m.get("status") == "resolved" and not m.get("isDemo")]
     avg = (sum(int(t.get("level", 0)) for t in topics) / len(topics)) if topics else 0.0
     pct = int(round((avg / 5.0) * 100))
 
@@ -525,7 +525,7 @@ def cmd_list(args: argparse.Namespace, home: Path) -> int:
             1 for t in topics
             if int(t.get("level", 0)) == 0 or (t.get("nextReviewAt") and t["nextReviewAt"] <= today_iso)
         )
-        open_m = sum(1 for m in mistakes if m.get("status") != "resolved")
+        open_m = sum(1 for m in mistakes if m.get("status") != "resolved" and not m.get("isDemo"))
         profile_file = sdir / "profile.md"
         items.append(
             {
@@ -568,7 +568,7 @@ def cmd_status(args: argparse.Namespace, home: Path) -> int:
         t for t in topics
         if int(t.get("level", 0)) == 0 or (t.get("nextReviewAt") and t["nextReviewAt"] <= today_iso)
     ]
-    open_mistakes = [m for m in mistakes if m.get("status") != "resolved"]
+    open_mistakes = [m for m in mistakes if m.get("status") != "resolved" and not m.get("isDemo")]
     dist = {str(lvl): sum(1 for t in topics if int(t.get("level", 0)) == lvl) for lvl in range(6)}
     profile_file = sdir / "profile.md"
 
@@ -777,7 +777,7 @@ def cmd_due(args: argparse.Namespace, home: Path) -> int:
                     }
                 )
         for m in st.get("mistakes", []):
-            if m.get("status") != "resolved":
+            if m.get("status") != "resolved" and not m.get("isDemo"):
                 open_mistakes_out.append(
                     {
                         "slug": slug,

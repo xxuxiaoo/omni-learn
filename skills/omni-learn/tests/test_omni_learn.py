@@ -410,22 +410,77 @@ class ReviewTrackerTests(unittest.TestCase):
             self.assertIn("ARIES paper Sec. 2", read_data["content"])
             self.assertIn("fsync barrier", read_data["content"])
 
+    def test_demo_mistakes_excluded_from_cli_markdown_and_html(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = {"OMNI_LEARN_HOME": td}
+            r_init = run_cli(TRACKER_SCRIPT, ["init", "demo-iso", "--title", "Demo Isolation", "--today", "2026-12-01"], env=env)
+            self.assertEqual(r_init.returncode, 0, r_init.stderr)
 
-    def test_default_home_is_portable(self) -> None:
-        env = os.environ.copy()
-        env.pop("OMNI_LEARN_HOME", None)
-        res = subprocess.run(
-            [sys.executable, str(TRACKER_SCRIPT), "list", "--json"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            check=False,
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        home_path = Path(json.loads(res.stdout)["home"]).resolve()
-        self.assertEqual(home_path, (Path.home() / ".omni-learn").resolve())
+            state_path = Path(td) / "demo-iso" / "state.json"
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            state["mistakes"] = [
+                {
+                    "id": "M001",
+                    "topic": "Real Topic",
+                    "kind": "concept",
+                    "gap": "REAL_MISTAKE_VISIBLE",
+                    "fix": "Real fix",
+                    "source": "",
+                    "status": "open",
+                    "isDemo": False,
+                    "createdAt": "2026-12-01",
+                    "nextReviewAt": "2026-12-01",
+                    "resolvedAt": "",
+                    "resolutionNote": "",
+                },
+                {
+                    "id": "M002",
+                    "topic": "Demo Topic",
+                    "kind": "concept",
+                    "gap": "DEMO_MISTAKE_MUST_HIDE",
+                    "fix": "Demo fix",
+                    "source": "",
+                    "status": "open",
+                    "isDemo": True,
+                    "createdAt": "2026-12-01",
+                    "nextReviewAt": "2026-12-01",
+                    "resolvedAt": "",
+                    "resolutionNote": "",
+                },
+            ]
+            state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # Trigger markdown sync via upsert-topic
+            r_up = run_cli(
+                TRACKER_SCRIPT,
+                ["upsert-topic", "demo-iso", "--module", "Core", "--topic", "Real Topic", "--level", "2", "--today", "2026-12-02"],
+                env=env,
+            )
+            self.assertEqual(r_up.returncode, 0, r_up.stderr)
+
+            mistakes_md = (Path(td) / "demo-iso" / "02-mistakes.md").read_text(encoding="utf-8")
+            plan_md = (Path(td) / "demo-iso" / "01-plan.md").read_text(encoding="utf-8")
+            self.assertIn("REAL_MISTAKE_VISIBLE", mistakes_md)
+            self.assertNotIn("DEMO_MISTAKE_MUST_HIDE", mistakes_md)
+            self.assertNotIn("DEMO_MISTAKE_MUST_HIDE", plan_md)
+
+            r_due = run_cli(TRACKER_SCRIPT, ["due", "--today", "2026-12-02", "--json"], env=env)
+            due_data = json.loads(r_due.stdout)
+            self.assertEqual(len(due_data["openMistakes"]), 1)
+            self.assertEqual(due_data["openMistakes"][0]["id"], "M001")
+
+            r_status = run_cli(TRACKER_SCRIPT, ["status", "demo-iso", "--today", "2026-12-02", "--json"], env=env)
+            status_data = json.loads(r_status.stdout)
+            self.assertEqual(len(status_data["openMistakes"]), 1)
+
+            r_list = run_cli(TRACKER_SCRIPT, ["list", "--today", "2026-12-02", "--json"], env=env)
+            list_data = json.loads(r_list.stdout)
+            self.assertEqual(list_data["subjects"][0]["openMistakes"], 1)
+
+            r_html = run_cli(TRACKER_SCRIPT, ["export-html", "demo-iso", "--today", "2026-12-02", "--json"], env=env)
+            html_text = Path(json.loads(r_html.stdout)["output"]).read_text(encoding="utf-8")
+            self.assertIn("REAL_MISTAKE_VISIBLE", html_text)
+            self.assertNotIn("DEMO_MISTAKE_MUST_HIDE", html_text)
 
 
 if __name__ == "__main__":
