@@ -28,10 +28,12 @@ const state = {
   view: 'learn',
   mapSub: 'graph', // 'graph' | 'summary'
   summaryScope: 'all',
-  reviewSub: 'review_cards', // 'review_cards' | 'mistake_cards' | 'notes'
+  reviewSub: 'review_cards', // 'review_cards' | 'mistake_cards'
   flashFilter: 'due', // 'due' | 'all'
-  kbFilter: 'all', // 'all' | 'diagram' | 'note'
+  retestCardId: '', // explicit single-card retest from browse bank
+  expandedBankIds: new Set(),
   treeOpen: false,
+  treeSearch: '',
   notesOpen: false,
   activeNoteIdx: 0,
   retellOpen: false,
@@ -45,14 +47,15 @@ const state = {
   mindmapTransform: null,
   mindmapFullscreen: false,
   mindmapLeafTopic: '',
+  mindmapSearch: '',
+  pendingFocusTopic: '',
   warmupDismissed: false,
   warmupIdx: 0,
   warmupFlipped: false,
   flashIdx: 0,
   flashFlipped: false,
-  modelSearch: '',
-  modelsLoaded: false,
-  modelsList: [],
+  quotes: [], // Array<{ id, text, blockId, occurrence }>
+  quoteQuestion: '',
   summarySvg: '',
   summaryMeta: null,
   exportResult: null,
@@ -113,6 +116,125 @@ function formatInlineMd(escapedText) {
 
 function fmtRich(v) {
   return formatInlineMd(esc(normalizeNewlines(v)));
+}
+
+/**
+ * Clean block-level Markdown renderer for detail notes (eliminates raw `**` / `###` leakage).
+ */
+function renderMarkdown(md) {
+  const lines = normalizeNewlines(md).split('\n');
+  const html = [];
+  let listType = null;
+  const closeList = () => {
+    if (listType) {
+      html.push(listType === 'ol' ? '</ol>' : '</ul>');
+      listType = null;
+    }
+  };
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      closeList();
+      continue;
+    }
+    const hMatch = line.match(/^(#{1,3})\s+(.+)$/);
+    if (hMatch) {
+      closeList();
+      const lvl = hMatch[1].length;
+      html.push(`<h${lvl}>${formatInlineMd(esc(hMatch[2]))}</h${lvl}>`);
+      continue;
+    }
+    if (line.startsWith('> ')) {
+      closeList();
+      html.push(`<blockquote>${formatInlineMd(esc(line.slice(2)))}</blockquote>`);
+      continue;
+    }
+    const ulMatch = line.match(/^[-*•]\s+(.+)$/);
+    if (ulMatch) {
+      if (listType !== 'ul') {
+        closeList();
+        html.push('<ul>');
+        listType = 'ul';
+      }
+      html.push(`<li>${formatInlineMd(esc(ulMatch[1]))}</li>`);
+      continue;
+    }
+    const olMatch = line.match(/^(\d+)[.)、]\s+(.+)$/);
+    if (olMatch) {
+      if (listType !== 'ol') {
+        closeList();
+        html.push('<ol>');
+        listType = 'ol';
+      }
+      html.push(`<li>${formatInlineMd(esc(olMatch[2]))}</li>`);
+      continue;
+    }
+    closeList();
+    html.push(`<p>${formatInlineMd(esc(line))}</p>`);
+  }
+  closeList();
+  return `<div class="ol-md">${html.join('')}</div>`;
+}
+
+/**
+ * Renders whitebox derivation into airy step cards with breathing room (eliminates dense text wall fatigue)
+ * while preserving continuous selectable text for cross-paragraph selection and anchor highlights.
+ */
+function renderStepProse(rawText) {
+  const norm = normalizeNewlines(rawText).trim();
+  if (!norm) return '';
+  const blocks = norm.split(/\n{2,}/).map((b) => b.trim()).filter(Boolean);
+  const splitBlocks =
+    blocks.length > 1
+      ? blocks
+      : norm.split(/\n(?=(?:\d+[.)、]|[①②③④⑤⑥⑦⑧⑨⑩]))/).map((b) => b.trim()).filter(Boolean);
+
+  const hasNumberedSteps = splitBlocks.length >= 2 && splitBlocks.some((b) => /^(?:\d+[.)、]|[①②③④⑤⑥⑦⑧⑨⑩])/.test(b));
+  if (hasNumberedSteps) {
+    return `<div class="step-prose-list">${splitBlocks
+      .map((blk, i) => {
+        const m = blk.match(/^(?:(\d+)[.)、]|([①②③④⑤⑥⑦⑧⑨⑩]))\s*([\s\S]*)$/);
+        const numLabel = m ? (m[1] || m[2]) : `${i + 1}`;
+        const bodyText = m ? m[3] : blk;
+        const paras = bodyText
+          .split(/\n+/)
+          .map((p) => p.trim())
+          .filter(Boolean)
+          .map((p) => `<p>${formatInlineMd(esc(p))}</p>`)
+          .join('');
+        return `<div class="step-prose-card"><span class="step-prose-badge">${esc(numLabel)}</span><div class="step-prose-body">${paras}</div></div>`;
+      })
+      .join('')}</div>`;
+  }
+
+  return splitBlocks
+    .map((blk) => `<p class="manual-para">${formatInlineMd(esc(blk)).replace(/\n/g, '<br>')}</p>`)
+    .join('');
+}
+
+function resetSubjectViewState() {
+  state.collapsedOutlineIds.clear();
+  state.collapsedMindmapIds.clear();
+  state.expandedBankIds.clear();
+  state.selectedTopic = '';
+  state.summarySvg = '';
+  state.summaryMeta = null;
+  state.exportResult = null;
+  state.mindmapTransform = null;
+  state.mindmapFullscreen = false;
+  state.mindmapLeafTopic = '';
+  state.mindmapSearch = '';
+  state.pendingFocusTopic = '';
+  state.treeSearch = '';
+  state.flashIdx = 0;
+  state.flashFlipped = false;
+  state.retestCardId = '';
+  state.warmupDismissed = false;
+  state.warmupIdx = 0;
+  state.warmupFlipped = false;
+  state.quotes = [];
+  state.quoteQuestion = '';
+  state.popover = null;
 }
 
 function daysBetween(fromIso, toIso) {
@@ -532,28 +654,11 @@ async function refreshWorkspace({ slug, view, pageId, focusNoteId = '', preserve
       ...(pageId ? { pageId } : {}),
     });
     if (seq !== fetchSeq) return; // stale response dropped
-    state.modelsLoaded = false;
     applyWorkspacePayload(snap, { preserveView, focusNoteId });
-    if (state.view === 'map' && state.mapSub === 'summary') loadSummaryMapIfNeeded();
-    if (state.view === 'review' && state.reviewSub === 'notes') loadModelsIfNeeded();
+    if (state.view === 'map' && state.mapSub === 'summary') loadSummaryMapIfNeeded({ preserveViewport: false });
   } catch (err) {
     if (seq !== fetchSeq) return;
     showToast(`加载工作台失败：${err?.message || err}`, { isError: true, ms: 4000 });
-  }
-}
-
-async function loadModelsIfNeeded(force = false) {
-  if (state.modelsLoaded && !force) return;
-  try {
-    const res = await callServer('app_list_models', {
-      slug: state.workspace?.activeSlug || '',
-      allSubjects: false,
-    });
-    state.modelsList = Array.isArray(res?.models) ? res.models : [];
-    state.modelsLoaded = true;
-    render();
-  } catch (err) {
-    showToast(`加载笔记与图解失败：${err?.message || err}`, { isError: true });
   }
 }
 
@@ -726,13 +831,8 @@ function renderTopbar() {
       </nav>
 
       <div class="topbar-right">
-        ${
-          state.view === 'learn'
-            ? `<button id="btn-open-reading-modal" class="icon-btn" title="导入文章段落或本地原著/论文/源码进入划词精读">📄<span class="btn-label-hide-narrow"> 精读</span></button>`
-            : ''
-        }
         <span class="stat-chip" title="当前科目平均熟练度与待学项">熟练度 ${avg}/5 · 待学 ${dueCount}</span>
-        ${!state.canMessage ? `<span class="stat-chip" title="全屏浏览模式：本地离线复习，不消耗 AI 额度">全屏浏览</span>` : ''}
+        ${!state.canMessage ? `<span class="stat-chip" title="全屏复盘模式：看导图、刷闪卡、查大纲（不耗 AI 额度）">全屏复盘</span>` : ''}
       </div>
     </header>
   `;
@@ -742,6 +842,7 @@ function renderTreeDrawer() {
   const ws = state.workspace;
   const pages = ws?.pages || [];
   const activeId = ws?.activePage?.id || '';
+  const open = state.treeOpen && state.view === 'learn';
 
   const byParent = new Map();
   const idSet = new Set(pages.map((p) => p.id));
@@ -760,26 +861,38 @@ function renderTreeDrawer() {
   }
   walk('__root__', 0);
 
-  const itemsHtml = ordered.length
-    ? ordered
+  const q = state.treeSearch.trim().toLowerCase();
+  const visibleItems = q
+    ? ordered.filter((p) => `${p.title} ${p.topic || ''}`.toLowerCase().includes(q))
+    : ordered;
+
+  const itemsHtml = visibleItems.length
+    ? visibleItems
         .map(
           (p) => `
-        <button class="tree-item ${p.id === activeId ? 'active' : ''}" data-open-page="${esc(p.id)}" style="padding-left:${8 + Math.min(p.depth, 4) * 14}px">
+        <button class="tree-item ${p.id === activeId ? 'active' : ''}" data-open-page="${esc(p.id)}" style="padding-left:${8 + (q ? 0 : Math.min(p.depth, 4) * 14)}px">
           <span>${KIND_ICONS[p.kind] || '📄'}</span>
           <span class="title-txt">${esc(p.title)}</span>
           ${p.marginNoteCount > 0 ? `<span class="mini-badge">${p.marginNoteCount}旁白</span>` : ''}
         </button>`
         )
         .join('')
-    : '<div style="padding:14px;color:var(--ol-muted);font-size:12px">还没有学习记录，开始第一课后会自动记录在这里。</div>';
+    : `<div style="padding:14px;color:var(--ol-muted);font-size:12px">${pages.length ? '没有匹配的课程记录' : '还没有学习记录，开始第一课后会自动记录在这里。'}</div>`;
 
   return `
-    <aside class="tree-drawer ${state.treeOpen && state.view === 'learn' ? '' : 'collapsed'}" aria-label="学习记录目录">
+    <div id="tree-backdrop" class="tree-backdrop ${open ? '' : 'hidden'}"></div>
+    <aside class="tree-drawer ${open ? '' : 'collapsed'}" aria-label="学习记录目录">
       <div class="drawer-head">
         <span>学习记录（${pages.length}）</span>
         <button id="btn-close-tree" class="icon-btn" style="height:22px;padding:0 6px">✕</button>
       </div>
+      <div class="tree-search-wrap">
+        <input id="tree-search-input" class="pop-input" style="width:100%;padding:6px 9px" placeholder="🔍 搜历史课程…" value="${esc(state.treeSearch)}" />
+      </div>
       <div class="tree-list">${itemsHtml}</div>
+      <div class="tree-drawer-foot">
+        <button id="btn-open-reading-modal" class="secondary-btn" style="width:100%;font-size:12px">＋ 导入原文 / 本地文件精读</button>
+      </div>
     </aside>
   `;
 }
@@ -865,13 +978,13 @@ function renderWhiteboxSection(page) {
     <article class="manual-article" data-selectable="true">
       <div class="manual-header">
         <span style="font-size:13.5px;font-weight:750">📖 完整说明与一步步推导</span>
-        <span style="font-size:11.5px;color:var(--ol-muted)">任意字句或整段划词即可旁白速解 / 追根深挖</span>
+        <span style="font-size:11.5px;color:var(--ol-muted)">任意字句或整段划词即可速解 / 深挖 / 批量引用</span>
       </div>
       ${
         wb.premises?.length
           ? `<div class="manual-section" data-block-id="wb_premises" data-anchor-scope="true">
               <div class="manual-sec-title">一、前提与出发点</div>
-              <div class="manual-prose">${wb.premises.map((p) => `• ${fmtRich(p)}`).join('\n')}</div>
+              <ul class="premise-list">${wb.premises.map((p) => `<li>${fmtRich(p)}</li>`).join('')}</ul>
             </div>`
           : ''
       }
@@ -879,7 +992,7 @@ function renderWhiteboxSection(page) {
         wb.derivation
           ? `<div class="manual-section" data-block-id="wb_derivation" data-anchor-scope="true">
               <div class="manual-sec-title">二、逐步因果推导</div>
-              <div class="manual-prose">${fmtRich(wb.derivation)}</div>
+              ${renderStepProse(wb.derivation)}
             </div>`
           : ''
       }
@@ -887,7 +1000,7 @@ function renderWhiteboxSection(page) {
         wb.counterExample
           ? `<div class="manual-section" data-block-id="wb_counter" data-anchor-scope="true">
               <div class="manual-sec-title">三、常见误解与反驳辨析</div>
-              <div class="manual-prose">${fmtRich(wb.counterExample)}</div>
+              ${renderStepProse(wb.counterExample)}
             </div>`
           : ''
       }
@@ -1165,7 +1278,7 @@ function renderLearnBody(page) {
   } else if (page.kind === 'reading') {
     const blocks = Array.isArray(page.readingBlocks) ? page.readingBlocks : [];
     const readingDiagram = page.svg
-      ? `<details class="whitebox-box" open><summary><span>🖼️ 配套结构图</span><span style="font-size:11.5px;color:var(--ol-muted);font-weight:400">已自动收录到「复习 → 笔记」</span></summary><div id="wb-svg-stage" class="svg-stage" style="margin-top:10px" data-selectable="true">${prefixLocalSvg(page.svg, 'wb')}</div></details>`
+      ? `<details class="whitebox-box" open><summary><span>🖼️ 配套结构图</span><span style="font-size:11.5px;color:var(--ol-muted);font-weight:400">可随时从学习记录或知识图谱回看</span></summary><div id="wb-svg-stage" class="svg-stage" style="margin-top:10px" data-selectable="true">${prefixLocalSvg(page.svg, 'wb')}</div></details>`
       : '';
     mainCanvas = `
       ${renderPrereqStrip(page)}
@@ -1212,7 +1325,7 @@ function renderLearnBody(page) {
         <div class="retell-col corrected">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
             <h4 style="min-width:0">🟢 修正图解：${esc(r.modelName || page.title)}</h4>
-            <span style="font-size:11px;color:var(--ol-success);flex-shrink:0">✓ 已自动收进图解库</span>
+            <span style="font-size:11px;color:var(--ol-success);flex-shrink:0">✓ 已自动归档</span>
           </div>
           <div class="svg-stage">${prefixLocalSvg(r.correctedSvg, 'rc')}</div>
         </div>
@@ -1356,6 +1469,35 @@ function renderNotesFloatCard(page) {
   `;
 }
 
+function renderQuoteDock() {
+  if (state.view !== 'learn' || !state.quotes.length) {
+    return '<div id="quote-dock" class="quote-dock hidden"></div>';
+  }
+  return `
+    <div id="quote-dock" class="quote-dock" aria-label="划词引用追问条">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <span style="font-size:12px;font-weight:700;color:var(--ol-accent)">📎 已引用 ${state.quotes.length} 处（可继续划选添加）</span>
+        <button id="btn-clear-quotes" class="flash-subtle-link">清空</button>
+      </div>
+      <div class="quote-chips">
+        ${state.quotes
+          .map(
+            (q, i) => `
+          <span class="quote-chip" title="${esc(q.text)}">
+            <span class="quote-chip-txt">“${esc(q.text.length > 22 ? `${q.text.slice(0, 20)}…` : q.text)}”</span>
+            <button class="quote-chip-del" data-remove-quote="${i}" aria-label="移除引用">✕</button>
+          </span>`
+          )
+          .join('')}
+      </div>
+      <div class="quote-input-row">
+        <input id="quote-question-input" type="text" placeholder="可选：补充一句你想问什么（留空则逐条贴旁白速解）" value="${esc(state.quoteQuestion)}" />
+        <button id="btn-send-quotes" class="primary-btn">💬 发送追问</button>
+      </div>
+    </div>
+  `;
+}
+
 function renderMindmapLeafCard() {
   const ws = state.workspace;
   const subj = ws?.subject;
@@ -1364,6 +1506,7 @@ function renderMindmapLeafCard() {
   if (!topic) return '<div id="mm-leaf-card" class="mm-leaf-card hidden"></div>';
   const pathTrail = (Array.isArray(topic.path) && topic.path.length ? topic.path : [topic.module]).join(' › ');
   const linkedId = [...(topic.pageIds || []), ...(topic.evidence || []).map((e) => e.pageId)].filter(Boolean).pop() || '';
+  const noteCard = (ws.detailNotes || []).find((n) => n.file === topic.noteFile || n.topic === topic.topic);
   return `
     <div id="mm-leaf-card" class="mm-leaf-card">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
@@ -1374,14 +1517,51 @@ function renderMindmapLeafCard() {
         <button id="btn-close-mm-leaf" class="icon-btn" style="height:22px;padding:0 6px">✕</button>
       </div>
       <div style="font-size:12px;color:var(--ol-muted)">熟练度：${topic.level}/5（${LEVEL_LABELS[topic.level] || ''}）${topic.pendingVerification ? ' · 待补微输出' : ''}</div>
-      ${topic.notes ? `<div style="font-size:12.5px;line-height:1.5;max-height:76px;overflow-y:auto">${esc(topic.notes)}</div>` : ''}
+      ${topic.notes ? `<div style="font-size:12.5px;line-height:1.55;max-height:80px;overflow-y:auto">${esc(topic.notes)}</div>` : ''}
       <div style="display:flex;gap:6px;flex-wrap:wrap">
         <button class="primary-btn" style="font-size:12px;padding:5px 10px" data-mm-learn-topic="${esc(topic.topic)}">🚀 马上学</button>
         ${linkedId ? `<button class="secondary-btn" style="font-size:12px;padding:5px 10px" data-jump-page="${esc(linkedId)}">📖 回看课程</button>` : ''}
+        ${noteCard ? `<button class="secondary-btn" style="font-size:12px;padding:5px 10px" data-open-note-slug="${esc(noteCard.slug)}">📄 看要点</button>` : ''}
         <button class="secondary-btn" style="font-size:12px;padding:5px 10px" data-mm-goto-outline="${esc(topic.topic)}">🧭 在大纲看</button>
       </div>
     </div>
   `;
+}
+
+function positionMindmapLeafCard() {
+  const card = document.getElementById('mm-leaf-card');
+  if (!card || card.classList.contains('hidden') || !state.mindmapLeafTopic || !mindmapCanvasHandle) return;
+  const host = card.parentElement;
+  if (!host) return;
+  const nodeRect = mindmapCanvasHandle.getTopicRect?.(state.mindmapLeafTopic);
+  const hostW = host.clientWidth || 640;
+  const hostH = host.clientHeight || 420;
+  const cardW = card.offsetWidth || 300;
+  const cardH = card.offsetHeight || 168;
+  const margin = 12;
+
+  if (!nodeRect) {
+    card.style.left = `${Math.max(margin, hostW - cardW - margin)}px`;
+    card.style.top = `${Math.max(margin, hostH - cardH - margin)}px`;
+    return;
+  }
+
+  // Prefer right of clicked node -> else left -> else centered below/above, clamped strictly inside stage
+  let left = nodeRect.right + 12;
+  if (left + cardW + margin > hostW) {
+    left = nodeRect.left - cardW - 12;
+  }
+  if (left < margin) {
+    left = Math.max(margin, Math.min(hostW - cardW - margin, nodeRect.cx - cardW / 2));
+  }
+  let top = nodeRect.top - 8;
+  if (top + cardH + margin > hostH) {
+    top = hostH - cardH - margin;
+  }
+  top = Math.max(margin, top);
+
+  card.style.left = `${Math.round(left)}px`;
+  card.style.top = `${Math.round(top)}px`;
 }
 
 function renderMindmapFullscreenOverlay() {
@@ -1391,6 +1571,7 @@ function renderMindmapFullscreenOverlay() {
       <div class="mm-fs-toolbar">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <strong style="font-size:14px">🌳 ${esc(state.workspace?.subject?.title || '思维导图')}</strong>
+          <input id="mm-search-input-fs" class="mm-search-input" placeholder="🔍 搜节点并定位…" value="${esc(state.mindmapSearch)}" />
           <button class="icon-btn ${state.summaryScope === 'all' ? 'active' : ''}" data-summary-scope="all">全部内容</button>
           <button class="icon-btn ${state.summaryScope === 'today' ? 'active' : ''}" data-summary-scope="today">今天学的</button>
         </div>
@@ -1399,6 +1580,7 @@ function renderMindmapFullscreenOverlay() {
           <span class="icon-btn" id="mm-zoom-label-fs" style="cursor:default">${state.mindmapZoomPercent}%</span>
           <button class="icon-btn" data-mm-act="zoom-in" title="放大">+</button>
           <button class="icon-btn" data-mm-act="fit" title="居中适配全图">居中适配</button>
+          <button class="icon-btn" data-mm-act="depth-2">展开到2级</button>
           <button class="icon-btn" data-mm-act="expand-all">全部展开</button>
           <button class="primary-btn" id="btn-exit-mm-fullscreen">✕ 退出全屏</button>
         </div>
@@ -1427,12 +1609,14 @@ function renderMapView() {
       ${
         state.mapSub === 'summary'
           ? `<div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center">
+              <input id="mm-search-input-inline" class="mm-search-input" placeholder="🔍 搜节点并定位…" value="${esc(state.mindmapSearch)}" />
               <button class="icon-btn ${state.summaryScope === 'all' ? 'active' : ''}" data-summary-scope="all">全部内容</button>
               <button class="icon-btn ${state.summaryScope === 'today' ? 'active' : ''}" data-summary-scope="today">今天学的</button>
               <button class="icon-btn" data-mm-act="zoom-out" title="缩小">−</button>
               <span class="icon-btn" id="mm-zoom-label-inline" style="cursor:default">${state.mindmapZoomPercent}%</span>
               <button class="icon-btn" data-mm-act="zoom-in" title="放大">+</button>
               <button class="icon-btn" data-mm-act="fit" title="居中适配全图">居中适配</button>
+              <button class="icon-btn" data-mm-act="depth-2">展开到2级</button>
               <button class="icon-btn" data-mm-act="expand-all">全部展开</button>
               <button id="btn-zoom-summary" class="icon-btn">⛶ 全屏看</button>
             </div>`
@@ -1451,7 +1635,7 @@ function renderMapView() {
                  <div id="mm-canvas-mount-inline" style="width:100%;height:100%"></div>
                  ${state.mindmapFullscreen ? '' : renderMindmapLeafCard()}
                </div>
-               <div style="margin-top:6px;font-size:11.5px;color:var(--ol-muted)">左键按住拖动画布 · 滚轮围绕鼠标缩放 · 双击空白居中适配 · 点分支可收起展开 · 点知识点看详情</div>`
+               <div style="margin-top:6px;font-size:11.5px;color:var(--ol-muted)">原生矢量画布（放大不模糊）· 左键拖拽 · 滚轮围绕鼠标缩放 · 双击空白居中 · 点分支折叠/展开 · 点节点在身旁看详情</div>`
             : '<div style="padding:28px;text-align:center;color:var(--ol-muted)">正在生成多级思维导图…</div>'
         }
       </div>
@@ -1561,55 +1745,67 @@ function renderMapView() {
   `;
 }
 
-function buildUnifiedKnowledgeCards(ws) {
-  const models = state.modelsList || [];
-  const notes = ws?.detailNotes || [];
-  const byKey = new Map();
-
-  for (const m of models) {
-    const key = (m.topic || m.title || m.id).trim();
-    if (!byKey.has(key)) {
-      byKey.set(key, {
-        key,
-        title: m.title || m.topic || '课程图解',
-        topic: m.topic || m.title || '',
-        summary: m.summary || '',
-        svg: m.svg || '',
-        svgs: m.svg ? [{ title: m.title || m.topic || '图解', svg: m.svg }] : [],
-        note: null,
-      });
-    } else if (m.svg) {
-      const entry = byKey.get(key);
-      if (!entry.svg) entry.svg = m.svg;
-      if (!entry.svgs.some((x) => x.svg === m.svg)) {
-        entry.svgs.push({ title: m.title || m.topic || '图解', svg: m.svg });
-      }
-    }
+function renderCardBankList(cards, { kind, today }) {
+  if (!cards.length) {
+    return `
+      <div class="empty-hero">
+        <h3>${kind === 'mistake' ? '当前没有收录任何错题' : '暂无复习闪卡'}</h3>
+        <p>${kind === 'mistake' ? '只有在微输出通关、复述或追问中真实答错时才会收录到这里。' : '每学完一个新知识点，系统会自动沉淀 1–2 张问答复习卡在这里。'}</p>
+      </div>
+    `;
   }
-
-  for (const n of notes) {
-    const key = (n.topic || n.slug).trim();
-    if (byKey.has(key)) {
-      byKey.get(key).note = n;
-    } else {
-      byKey.set(key, {
-        key,
-        title: n.topic || n.slug,
-        topic: n.topic || n.slug,
-        summary: extractNoteEssence(n.content),
-        svg: '',
-        note: n,
-      });
-    }
-  }
-  return [...byKey.values()];
+  return `
+    <div style="font-size:12px;color:var(--ol-muted)">清单浏览模式：仅用于查看全部题库与复习状态，不会重复打分；想重练某题可点卡片上的「重新自测」。</div>
+    <div class="card-bank-list">
+      ${cards
+        .map((c) => {
+          const isDue = !c.nextReviewAt || c.nextReviewAt <= today;
+          const reviewedToday = c.lastReviewedAt === today;
+          let pillClass = 'scheduled';
+          let pillText = c.nextReviewAt ? `下次复习 ${c.nextReviewAt}` : '已排期';
+          if (reviewedToday && !isDue) {
+            pillClass = 'done';
+            pillText = `✓ 今日已刷 · 下次 ${c.nextReviewAt}`;
+          } else if (isDue) {
+            pillClass = 'due';
+            pillText = '待复习';
+          }
+          const expanded = state.expandedBankIds.has(c.id);
+          const frontTxt = kind === 'mistake' ? c.question || c.gap : c.front;
+          const backTxt = kind === 'mistake' ? c.fix : c.back;
+          return `
+            <div class="card-bank-item">
+              <div class="card-bank-head">
+                <span class="tier-badge ${kind === 'mistake' ? 'devil' : ''}">${esc(c.topic)}</span>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                  <span class="card-status-pill ${pillClass}">${esc(pillText)}</span>
+                  <button class="flash-subtle-link" data-retest-card-id="${esc(c.id)}">重新自测</button>
+                </div>
+              </div>
+              <div style="font-size:14px;font-weight:650;line-height:1.65;cursor:pointer" data-toggle-bank-id="${esc(c.id)}">${fmtRich(frontTxt)}</div>
+              ${
+                expanded
+                  ? `<div class="card-bank-answer">${kind === 'mistake' && c.question ? `<div style="font-size:12px;color:var(--ol-danger);margin-bottom:6px">上次错因：${fmtRich(c.gap)}</div>` : ''}${fmtRich(backTxt)}${c.source ? `<div style="margin-top:6px;font-size:11.5px;color:var(--ol-muted)">出处：${esc(c.source)}</div>` : ''}</div>`
+                  : `<div style="font-size:11.5px;color:var(--ol-muted);cursor:pointer" data-toggle-bank-id="${esc(c.id)}">点击展开参考答案 ▾</div>`
+              }
+            </div>
+          `;
+        })
+        .join('')}
+    </div>
+  `;
 }
 
 function renderReviewView() {
   const ws = state.workspace;
   const subj = ws?.subject;
   if (!subj) {
-    return `<div class="empty-hero"><h3>尚无复习资料</h3><p>学完第一课后，复习闪卡、错题闪卡和笔记会自动汇总在这里（本地离线使用，不耗额度）。</p></div>`;
+    return `<div class="empty-hero"><h3>尚无复习资料</h3><p>学完第一课后，复习闪卡和错题闪卡会自动汇总在这里（本地离线使用，不耗额度）。</p></div>`;
+  }
+
+  // Keep Review strictly focused on 2 pure active-recall tabs (+ discreet export button)
+  if (state.reviewSub !== 'review_cards' && state.reviewSub !== 'mistake_cards') {
+    state.reviewSub = 'review_cards';
   }
 
   const subBar = `
@@ -1617,62 +1813,65 @@ function renderReviewView() {
       <div class="sub-switch">
         <button class="sub-tab ${state.reviewSub === 'review_cards' ? 'active' : ''}" data-review-sub="review_cards">🔁 复习闪卡</button>
         <button class="sub-tab ${state.reviewSub === 'mistake_cards' ? 'active' : ''}" data-review-sub="mistake_cards">❌ 错题闪卡</button>
-        <button class="sub-tab ${state.reviewSub === 'notes' ? 'active' : ''}" data-review-sub="notes">📚 笔记</button>
       </div>
-      <button id="btn-open-export-modal" class="export-mini-btn" title="导出可打印的离线复习讲义">↓ 导出</button>
+      <button id="btn-open-export-modal" class="export-mini-btn" title="导出可打印的离线复习讲义">↓ 导出讲义</button>
     </div>
   `;
 
   const warmupPack = ws?.warmupPack || { dailyGoal: 3, reviewedToday: 0, dailyCompleted: false };
-  const dailyBarHtml =
-    state.reviewSub === 'review_cards' || state.reviewSub === 'mistake_cards'
-      ? `<div class="daily-progress-bar ${warmupPack.dailyCompleted ? 'done' : ''}">
-          <span>${
-            warmupPack.dailyCompleted
-              ? `🎉 今日轻刷已达标（已刷 ${warmupPack.reviewedToday} 张）— 可以体面收工，也可以继续巩固`
-              : `⚡ 今日轻刷小目标：已完成 ${warmupPack.reviewedToday} / ${warmupPack.dailyGoal} 张（约 1 分钟，不堆焦虑）`
-          }</span>
-        </div>`
-      : '';
+  const dailyBarHtml = `<div class="daily-progress-bar ${warmupPack.dailyCompleted ? 'done' : ''}">
+    <span>${
+      warmupPack.dailyCompleted
+        ? `🎉 今日轻刷已达标（已刷 ${warmupPack.reviewedToday} 张）— 可以体面收工，也可以点清单查看全部题库`
+        : `⚡ 今日轻刷小目标：已完成 ${warmupPack.reviewedToday} / ${warmupPack.dailyGoal} 张（约 1 分钟，不堆焦虑）`
+    }</span>
+  </div>`;
 
   if (state.reviewSub === 'review_cards') {
     const allCards = sortByMemoryUrgency(subj.flashcards || [], ws.today);
     const dueCards = allCards.filter((c) => !c.nextReviewAt || c.nextReviewAt <= ws.today);
-    const activeList = state.flashFilter === 'due' ? dueCards : allCards;
+    const retestCard = state.retestCardId ? allCards.find((c) => c.id === state.retestCardId) : null;
 
     const filterRow = `
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
         <div class="sub-switch">
-          <button class="sub-tab ${state.flashFilter === 'due' ? 'active' : ''}" data-flash-filter="due">今日推荐刷卡</button>
-          <button class="sub-tab ${state.flashFilter === 'all' ? 'active' : ''}" data-flash-filter="all">全部闪卡 (${allCards.length})</button>
+          <button class="sub-tab ${state.flashFilter === 'due' && !retestCard ? 'active' : ''}" data-flash-filter="due">今日待刷 (${dueCards.length})</button>
+          <button class="sub-tab ${state.flashFilter === 'all' && !retestCard ? 'active' : ''}" data-flash-filter="all">全部题库 (${allCards.length})</button>
         </div>
         ${
-          activeList.length > 1
-            ? `<div style="display:flex;gap:6px"><button id="btn-flash-prev" class="icon-btn">← 上一张</button><button id="btn-flash-next" class="icon-btn">下一张 →</button></div>`
-            : ''
+          retestCard
+            ? `<button id="btn-exit-retest" class="icon-btn">← 返回题库清单</button>`
+            : state.flashFilter === 'due' && dueCards.length > 1
+              ? `<div style="display:flex;gap:6px"><button id="btn-flash-prev" class="icon-btn">← 上一张</button><button id="btn-flash-next" class="icon-btn">下一张 →</button></div>`
+              : ''
         }
       </div>
     `;
 
-    if (!activeList.length) {
+    if (state.flashFilter === 'all' && !retestCard) {
+      return `${subBar}${dailyBarHtml}${filterRow}${renderCardBankList(allCards, { kind: 'flashcard', today: ws.today })}`;
+    }
+
+    const practiceList = retestCard ? [retestCard] : dueCards;
+    if (!practiceList.length) {
       return `
         ${subBar}
         ${dailyBarHtml}
         ${filterRow}
         <div class="empty-hero">
           <h3>${allCards.length ? '🎉 今天该复习的闪卡已全部刷完！' : '暂无复习闪卡'}</h3>
-          <p>${allCards.length ? `其余 ${allCards.length} 张按遗忘曲线排在之后日期，可切「全部闪卡」随时提前翻看。` : '每学完一个新知识点，系统会自动沉淀 1–2 张问答复习卡在这里，按遗忘曲线智能安排复习。'}</p>
+          <p>${allCards.length ? `其余 ${allCards.length} 张已按遗忘曲线排在之后日期，可切「全部题库」浏览状态或指定重测。` : '每学完一个新知识点，系统会自动沉淀 1–2 张问答复习卡在这里。'}</p>
         </div>
       `;
     }
 
-    const idx = ((state.flashIdx % activeList.length) + activeList.length) % activeList.length;
-    const card = activeList[idx];
+    const idx = ((state.flashIdx % practiceList.length) + practiceList.length) % practiceList.length;
+    const card = practiceList[idx];
     return `
       ${subBar}
       ${dailyBarHtml}
       ${filterRow}
-      <div style="font-size:12.5px;color:var(--ol-muted)">按遗忘曲线优先抽出最濒临遗忘的卡片（已学熟的卡片忘了也只会温和回退，绝不重头惩罚）</div>
+      <div style="font-size:12.5px;color:var(--ol-muted)">${retestCard ? '单卡自测模式 · 完成后自动返回题库清单' : '按遗忘曲线优先抽出最濒临遗忘的卡片（老熟卡忘了也只会温和回退，绝不重头惩罚）'}</div>
       <div id="flashcard-box" class="flashcard ${state.flashFlipped ? 'flipped' : ''}">
         <div>
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
@@ -1693,114 +1892,79 @@ function renderReviewView() {
     `;
   }
 
-  if (state.reviewSub === 'mistake_cards') {
-    const allOpen = sortByMemoryUrgency(
-      (subj.mistakes || []).filter((m) => !m.isDemo && m.status === 'open'),
-      ws.today
-    );
-    const dueOpen = allOpen.filter((m) => !m.nextReviewAt || m.nextReviewAt <= ws.today);
-    const activeList = state.flashFilter === 'due' ? dueOpen : allOpen;
+  // Mistake cards tab (strictly separates due active recall vs browse bank)
+  const allOpen = sortByMemoryUrgency(
+    (subj.mistakes || []).filter((m) => !m.isDemo && m.status === 'open'),
+    ws.today
+  );
+  const dueOpen = allOpen.filter((m) => !m.nextReviewAt || m.nextReviewAt <= ws.today);
+  const retestMistake = state.retestCardId ? allOpen.find((m) => m.id === state.retestCardId) : null;
 
-    const filterRow = `
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
-        <div class="sub-switch">
-          <button class="sub-tab ${state.flashFilter === 'due' ? 'active' : ''}" data-flash-filter="due">今天该复习 (${dueOpen.length})</button>
-          <button class="sub-tab ${state.flashFilter === 'all' ? 'active' : ''}" data-flash-filter="all">全部错题 (${allOpen.length})</button>
-        </div>
-        ${
-          activeList.length > 1
+  const filterRow = `
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+      <div class="sub-switch">
+        <button class="sub-tab ${state.flashFilter === 'due' && !retestMistake ? 'active' : ''}" data-flash-filter="due">今日待攻克 (${dueOpen.length})</button>
+        <button class="sub-tab ${state.flashFilter === 'all' && !retestMistake ? 'active' : ''}" data-flash-filter="all">全部错题 (${allOpen.length})</button>
+      </div>
+      ${
+        retestMistake
+          ? `<button id="btn-exit-retest" class="icon-btn">← 返回错题清单</button>`
+          : state.flashFilter === 'due' && dueOpen.length > 1
             ? `<div style="display:flex;gap:6px"><button id="btn-flash-prev" class="icon-btn">← 上一张</button><button id="btn-flash-next" class="icon-btn">下一张 →</button></div>`
             : ''
-        }
-      </div>
-    `;
+      }
+    </div>
+  `;
 
-    if (!activeList.length) {
-      return `
-        ${subBar}
-        ${dailyBarHtml}
-        ${filterRow}
-        <div class="empty-hero">
-          <h3>${allOpen.length ? '🎉 今天该复习的错题已全部刷完！' : '🎉 当前没有待攻克的错题！'}</h3>
-          <p>${allOpen.length ? `其余 ${allOpen.length} 道错题排在后续日期，可切「全部错题」提前抽查。` : '只有在微输出通关、做题、复述或追问里真正答错时才会收录到这里。'}</p>
-        </div>
-      `;
-    }
+  if (state.flashFilter === 'all' && !retestMistake) {
+    return `${subBar}${dailyBarHtml}${filterRow}${renderCardBankList(allOpen, { kind: 'mistake', today: ws.today })}`;
+  }
 
-    const idx = ((state.flashIdx % activeList.length) + activeList.length) % activeList.length;
-    const card = activeList[idx];
-    const frontText = card.question || card.gap;
-    const backHtml = card.question
-      ? `<div style="font-size:12.5px;color:var(--ol-danger);margin-bottom:8px;white-space:pre-wrap">上次踩坑：${fmtRich(card.gap)}</div><div style="font-size:14.5px;line-height:1.75;white-space:pre-wrap">${fmtRich(card.fix)}</div>`
-      : `<div style="font-size:14.5px;line-height:1.75;white-space:pre-wrap">${fmtRich(card.fix)}</div>`;
-
+  const practiceList = retestMistake ? [retestMistake] : dueOpen;
+  if (!practiceList.length) {
     return `
       ${subBar}
       ${dailyBarHtml}
       ${filterRow}
-      <div style="font-size:12.5px;color:var(--ol-muted)">第 ${idx + 1} / ${activeList.length} 题 · 点击卡片翻面看正确答法</div>
-      <div id="flashcard-box" class="flashcard ${state.flashFlipped ? 'flipped' : ''}">
-        <div>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
-            <span class="tier-badge ${state.flashFlipped ? '' : 'devil'}">${esc(card.topic)}</span>
-            <button class="flash-subtle-link" data-flash-outcome="resolved" data-mistake-id="${esc(card.id)}" title="不再出现在错题本中">移出错题本</button>
-          </div>
-          ${
-            state.flashFlipped
-              ? backHtml
-              : `<div style="font-size:15px;line-height:1.75;font-weight:650;white-space:pre-wrap">${fmtRich(frontText)}</div>`
-          }
-        </div>
-        <div style="font-size:12px;color:var(--ol-muted);text-align:right">
-          ${state.flashFlipped ? '点击可翻回题目' : '先自己作答，再点卡片翻面 →'}
-        </div>
-      </div>
-      <div style="display:flex;justify-content:center;gap:12px;flex-wrap:wrap">
-        <button class="secondary-btn" style="min-width:128px" data-flash-outcome="again" data-mistake-id="${esc(card.id)}">🔴 还是不会</button>
-        <button class="primary-btn" style="min-width:128px" data-flash-outcome="good" data-mistake-id="${esc(card.id)}">🟢 搞定了</button>
+      <div class="empty-hero">
+        <h3>${allOpen.length ? '🎉 今天该复习的错题已全部刷完！' : '🎉 当前没有待攻克的错题！'}</h3>
+        <p>${allOpen.length ? `其余 ${allOpen.length} 道错题排在后续日期，可切「全部错题」查看清单或重新自测。` : '只有在微输出通关、做题、复述或追问里真正答错时才会收录到这里。'}</p>
       </div>
     `;
   }
 
-  // Unified clean 'notes' tab (diagrams + detail notes merged into clean clickable cards!)
-  const q = state.modelSearch.trim().toLowerCase();
-  const allKb = buildUnifiedKnowledgeCards(ws);
-  const filteredKb = allKb.filter((item) => {
-    if (state.kbFilter === 'diagram' && !item.svg) return false;
-    if (state.kbFilter === 'note' && !item.note) return false;
-    if (!q) return true;
-    return `${item.title} ${item.topic} ${item.summary} ${item.note?.content || ''}`.toLowerCase().includes(q);
-  });
+  const idx = ((state.flashIdx % practiceList.length) + practiceList.length) % practiceList.length;
+  const card = practiceList[idx];
+  const frontText = card.question || card.gap;
+  const backHtml = card.question
+    ? `<div style="font-size:12.5px;color:var(--ol-danger);margin-bottom:8px;white-space:pre-wrap">上次踩坑：${fmtRich(card.gap)}</div><div style="font-size:14.5px;line-height:1.75;white-space:pre-wrap">${fmtRich(card.fix)}</div>`
+    : `<div style="font-size:14.5px;line-height:1.75;white-space:pre-wrap">${fmtRich(card.fix)}</div>`;
 
   return `
     ${subBar}
-    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
-      <input id="model-search-input" class="pop-input" style="max-width:300px;padding:7px 10px" placeholder="🔍 搜索笔记或图解…" value="${esc(state.modelSearch)}" />
-      <div class="sub-switch">
-        <button class="sub-tab ${state.kbFilter === 'all' ? 'active' : ''}" data-kb-filter="all">全部 (${allKb.length})</button>
-        <button class="sub-tab ${state.kbFilter === 'diagram' ? 'active' : ''}" data-kb-filter="diagram">有图解</button>
-        <button class="sub-tab ${state.kbFilter === 'note' ? 'active' : ''}" data-kb-filter="note">有笔记</button>
+    ${dailyBarHtml}
+    ${filterRow}
+    <div style="font-size:12.5px;color:var(--ol-muted)">第 ${idx + 1} / ${practiceList.length} 题 · 点击卡片翻面看正确答法</div>
+    <div id="flashcard-box" class="flashcard ${state.flashFlipped ? 'flipped' : ''}">
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+          <span class="tier-badge ${state.flashFlipped ? '' : 'devil'}">${esc(card.topic)}</span>
+          <button class="flash-subtle-link" data-flash-outcome="resolved" data-mistake-id="${esc(card.id)}" title="不再出现在错题本中">移出错题本</button>
+        </div>
+        ${
+          state.flashFlipped
+            ? backHtml
+            : `<div style="font-size:15px;line-height:1.75;font-weight:650;white-space:pre-wrap">${fmtRich(frontText)}</div>`
+        }
+      </div>
+      <div style="font-size:12px;color:var(--ol-muted);text-align:right">
+        ${state.flashFlipped ? '点击可翻回题目' : '先自己作答，再点卡片翻面 →'}
       </div>
     </div>
-    ${
-      !state.modelsLoaded
-        ? '<div class="card-box" style="color:var(--ol-muted);font-size:12.5px">正在加载笔记与图解…</div>'
-        : filteredKb.length
-          ? `<div class="kb-grid">${filteredKb
-              .map(
-                (item, i) => `
-              <button class="kb-card" data-open-kb-idx="${i}">
-                <div class="kb-card-top">
-                  <span class="kb-card-title">${esc(item.title)}</span>
-                  <span class="kb-tag">${item.svg && item.note ? '图解+笔记' : item.svg ? '图解' : '笔记'}</span>
-                </div>
-                ${item.svg ? `<div class="model-thumb">${prefixLocalSvg(item.svg, `kb_${i}`)}</div>` : ''}
-                ${item.summary ? `<div class="kb-excerpt">${esc(normalizeNewlines(item.summary))}</div>` : ''}
-              </button>`
-              )
-              .join('')}</div>`
-          : '<div class="empty-hero"><h3>暂无匹配笔记</h3><p>学完带图解或要点笔记的课程后，会自动整洁收纳在这里。</p></div>'
-    }
+    <div style="display:flex;justify-content:center;gap:12px;flex-wrap:wrap">
+      <button class="secondary-btn" style="min-width:128px" data-flash-outcome="again" data-mistake-id="${esc(card.id)}">🔴 还是不会</button>
+      <button class="primary-btn" style="min-width:128px" data-flash-outcome="good" data-mistake-id="${esc(card.id)}">🟢 搞定了</button>
+    </div>
   `;
 }
 
@@ -1809,15 +1973,10 @@ function renderPopoverHtml() {
   if (!p) return '';
   return `
     <div class="pop-actions">
-      <button id="btn-pop-margin" class="pop-btn pop-btn-primary" title="不离开当前页，在旁边顺手解释">💬 旁白速解</button>
-      <button id="btn-pop-expand" class="pop-btn pop-btn-secondary" title="顺着主线往下追一层讲透">🔎 追根深挖</button>
-      <button id="btn-pop-toggle-input" class="pop-btn pop-btn-edit ${p.inputOpen ? 'active' : ''}" title="补一句你的具体疑问">✏️</button>
+      <button id="btn-pop-margin" class="pop-btn pop-btn-primary" title="不离开当前页，立刻原地贴旁白小卡片">💬 旁白速解</button>
+      <button id="btn-pop-expand" class="pop-btn pop-btn-secondary" title="围绕这一颗概念单开一节完整深挖课">🔎 追根深挖</button>
+      <button id="btn-pop-quote" class="pop-btn pop-btn-secondary" title="加入底部引用栏，可连续引用多个词再补充你的问题一起发">📎 引用</button>
     </div>
-    ${
-      p.inputOpen
-        ? `<input id="pop-question-input" class="pop-input" placeholder="补充你的具体疑问（回车默认旁白速解）" value="${esc(p.question || '')}" />`
-        : ''
-    }
   `;
 }
 
@@ -1873,17 +2032,16 @@ function syncPopoverDom() {
     popEl.style.top = `${Math.round(top)}px`;
   }
 
-  // Bind bubble events directly (preventDefault on mousedown keeps native blue selection intact!)
+  // Bind bubble events directly (preventDefault on mousedown keeps native selection intact!)
   const page = state.workspace?.activePage || null;
   const sendFromPopover = async (expand) => {
     if (!state.popover) return;
-    const question = document.getElementById('pop-question-input')?.value?.trim() || state.popover.question || '';
     const prompt = buildMarginAskPrompt({
       page,
       text: state.popover.text,
       blockId: state.popover.blockId,
       occurrence: state.popover.occurrence,
-      question,
+      question: '',
       expand,
     });
     closePopover({ clearSelection: true });
@@ -1892,33 +2050,27 @@ function syncPopoverDom() {
 
   const btnMargin = document.getElementById('btn-pop-margin');
   const btnExpand = document.getElementById('btn-pop-expand');
-  const btnEdit = document.getElementById('btn-pop-toggle-input');
-  const inputEl = document.getElementById('pop-question-input');
+  const btnQuote = document.getElementById('btn-pop-quote');
 
-  [btnMargin, btnExpand, btnEdit].forEach((b) => {
+  [btnMargin, btnExpand, btnQuote].forEach((b) => {
     b?.addEventListener('mousedown', (ev) => ev.preventDefault());
   });
   btnMargin?.addEventListener('click', () => sendFromPopover(false));
   btnExpand?.addEventListener('click', () => sendFromPopover(true));
-  btnEdit?.addEventListener('click', () => {
+  btnQuote?.addEventListener('click', () => {
     if (!state.popover) return;
-    state.popover.inputOpen = !state.popover.inputOpen;
-    syncPopoverDom();
-    if (state.popover?.inputOpen) {
-      document.getElementById('pop-question-input')?.focus();
-    }
-  });
-  if (inputEl) {
-    inputEl.addEventListener('input', (ev) => {
-      if (state.popover) state.popover.question = ev.target.value;
-    });
-    inputEl.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter' && !ev.shiftKey) {
-        ev.preventDefault();
-        sendFromPopover(false);
+    const { text, blockId, occurrence } = state.popover;
+    if (!state.quotes.some((q) => q.text === text)) {
+      if (state.quotes.length >= 8) {
+        showToast('单次最多同时引用 8 处，请先发送后再继续～');
+      } else {
+        state.quotes.push({ id: `q_${Date.now()}_${state.quotes.length}`, text, blockId, occurrence });
       }
-    });
-  }
+    }
+    closePopover({ clearSelection: true });
+    render();
+    document.getElementById('quote-question-input')?.focus();
+  });
 }
 
 function renderModal() {
@@ -1963,6 +2115,7 @@ function render() {
       <main class="main-stage">
         <div class="stage-inner">
           ${mainContent}
+          ${renderQuoteDock()}
           <div id="float-popover" class="float-popover hidden"></div>
         </div>
       </main>
@@ -2004,6 +2157,9 @@ function mountMindmapCanvas() {
       const lbl = document.getElementById(state.mindmapFullscreen ? 'mm-zoom-label-fs' : 'mm-zoom-label-inline');
       if (lbl) lbl.textContent = `${pct}%`;
     },
+    onViewportChange() {
+      positionMindmapLeafCard();
+    },
     onToggleBranch(branchId) {
       if (mindmapCanvasHandle) state.mindmapTransform = mindmapCanvasHandle.getTransform();
       if (state.collapsedMindmapIds.has(branchId)) state.collapsedMindmapIds.delete(branchId);
@@ -2024,6 +2180,12 @@ function mountMindmapCanvas() {
     },
   });
   state.mindmapZoomPercent = mindmapCanvasHandle.getZoomPercent();
+  if (state.pendingFocusTopic) {
+    const target = state.pendingFocusTopic;
+    state.pendingFocusTopic = '';
+    mindmapCanvasHandle.focusTopic?.(target, { targetScale: 1.15 });
+  }
+  positionMindmapLeafCard();
 }
 
 // ---------- Event Handlers ----------
@@ -2054,7 +2216,7 @@ function openReadingInputModal() {
   const html = `
     <div style="display:flex;flex-direction:column;gap:10px">
       <div style="font-size:12.5px;color:var(--ol-muted)">粘贴一段经典原著/文章段落，或直接填本地文件路径（支持 .pdf / .docx / .pptx / .md / 源码目录），发送到对话后会推送到右侧精读区供你随时划词拆解。</div>
-      <input id="read-source-title" class="pop-input" style="padding:8px 10px" placeholder="可选：资料名称（如《计算机网络》第三章 / 论文标题）" />
+      <input id="read-source-title" class="pop-input" style="padding:8px 10px" placeholder="可选：资料名称（如论文标题 / 教材章节 / 代码模块）" />
       <input id="read-source-path" class="pop-input" style="padding:8px 10px" placeholder="方式 A：填本地文件或目录绝对路径（可留空改用下方粘贴）" />
       <textarea id="read-source-text" class="textarea-box" style="min-height:110px" placeholder="方式 B：直接粘贴要精读的原文段落…"></textarea>
       <div style="display:flex;justify-content:flex-end;gap:8px">
@@ -2123,7 +2285,7 @@ async function openPageById(slug, pageId, switchToLearn = false) {
       // NEVER auto-open margin notes when navigating/returning to a page!
       state.notesOpen = false;
       state.activeNoteIdx = 0;
-      if (window.innerWidth <= 680) state.treeOpen = false;
+      state.treeOpen = false;
       state.popover = null;
       render();
       return true;
@@ -2145,26 +2307,83 @@ function bindEvents() {
       state.view = btn.getAttribute('data-view');
       state.popover = null;
       state.notesOpen = false;
+      state.treeOpen = false;
       render();
-      if (state.view === 'map' && state.mapSub === 'summary') loadSummaryMapIfNeeded();
-      if (state.view === 'review' && state.reviewSub === 'notes') loadModelsIfNeeded();
+      if (state.view === 'map' && state.mapSub === 'summary') loadSummaryMapIfNeeded({ preserveViewport: false });
     });
   });
 
-  // Subject switcher
+  // Subject switcher (full view-state reset so no stale filters/selection leak across subjects!)
   document.getElementById('subject-select')?.addEventListener('change', async (e) => {
     const nextSlug = e.target.value;
     if (!nextSlug) return;
-    state.collapsedOutlineIds.clear();
-    state.collapsedMindmapIds.clear();
-    state.selectedTopic = '';
-    state.summarySvg = '';
-    state.exportResult = null;
+    resetSubjectViewState();
     await refreshWorkspace({ slug: nextSlug, view: state.view, preserveView: true });
   });
 
+  // Multi-quote dock interactions (supports 1 or multiple quoted selections + optional user question)
+  document.querySelectorAll('[data-remove-quote]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.getAttribute('data-remove-quote'));
+      if (Number.isInteger(idx)) {
+        state.quotes.splice(idx, 1);
+        render();
+      }
+    });
+  });
+  document.getElementById('btn-clear-quotes')?.addEventListener('click', () => {
+    state.quotes = [];
+    state.quoteQuestion = '';
+    render();
+  });
+  const quoteInputEl = document.getElementById('quote-question-input');
+  const sendBatchQuotes = async () => {
+    if (!state.quotes.length) return;
+    const question = quoteInputEl?.value?.trim() || state.quoteQuestion.trim();
+    const quotesCopy = [...state.quotes];
+    let prompt = '';
+    if (quotesCopy.length === 1) {
+      prompt = buildMarginAskPrompt({
+        page,
+        text: quotesCopy[0].text,
+        blockId: quotesCopy[0].blockId,
+        occurrence: quotesCopy[0].occurrence,
+        question,
+        expand: false,
+      });
+    } else {
+      const itemsText = quotesCopy
+        .map(
+          (q, i) =>
+            `${i + 1}) 「${q.text}」${q.blockId ? ` (anchorBlockId="${q.blockId}" anchorOccurrence=${q.occurrence ?? 0})` : ''}`
+        )
+        .join('\n');
+      const qLine = question
+        ? `学习者亲自输入的综合追问：「${question}」（请针对该问题逐条解答并理清这些概念之间的联系，可把用户追问填入对应 marginNote.question）。`
+        : '学习者未输入额外追问，请为每一处引用分别挂一张 100–180 字的平实零比喻旁白速解小卡片（marginNote.question 必须留空 ""）。';
+      prompt = `[OMNI-MARGIN-BATCH slug="${slug}" targetPageId="${page?.id || ''}"] 请不要打断当前主线，也不要强行合开大杂烩深挖课。针对本页我引用的以下 ${quotesCopy.length} 处内容，在 targetPageId="${page?.id || ''}" 上分别贴出清晰独立的平实旁白速解小卡片：\n${itemsText}\n\n${qLine}`;
+    }
+    state.quotes = [];
+    state.quoteQuestion = '';
+    render();
+    await sendToConversation(prompt);
+  };
+  quoteInputEl?.addEventListener('input', (e) => {
+    state.quoteQuestion = e.target.value;
+  });
+  quoteInputEl?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void sendBatchQuotes();
+    }
+  });
+  document.getElementById('btn-send-quotes')?.addEventListener('click', () => void sendBatchQuotes());
+
   // Tree & floating margin card & reading-modal toggles
-  document.getElementById('btn-open-reading-modal')?.addEventListener('click', () => openReadingInputModal());
+  document.getElementById('btn-open-reading-modal')?.addEventListener('click', () => {
+    state.treeOpen = false;
+    openReadingInputModal();
+  });
   document.getElementById('btn-submit-reading-input')?.addEventListener('click', async () => {
     const title = document.getElementById('read-source-title')?.value?.trim() || '';
     const srcPath = document.getElementById('read-source-path')?.value?.trim() || '';
@@ -2289,6 +2508,20 @@ function bindEvents() {
     state.treeOpen = false;
     render();
   });
+  document.getElementById('tree-backdrop')?.addEventListener('click', () => {
+    state.treeOpen = false;
+    render();
+  });
+  document.getElementById('tree-search-input')?.addEventListener('input', (e) => {
+    state.treeSearch = e.target.value;
+    const pos = e.target.selectionStart;
+    render();
+    const el = document.getElementById('tree-search-input');
+    if (el) {
+      el.focus();
+      el.setSelectionRange(pos, pos);
+    }
+  });
   document.getElementById('btn-toggle-notes')?.addEventListener('click', (e) => {
     e.stopPropagation();
     state.notesOpen = !state.notesOpen;
@@ -2309,9 +2542,12 @@ function bindEvents() {
     if (pid) openPageById(slug, pid, true);
   });
 
-  // Open page from tree
+  // Open page from overlay tree (always closes overlay cleanly so reading stays unobstructed!)
   document.querySelectorAll('[data-open-page]').forEach((btn) => {
-    btn.addEventListener('click', () => openPageById(slug, btn.getAttribute('data-open-page')));
+    btn.addEventListener('click', () => {
+      state.treeOpen = false;
+      void openPageById(slug, btn.getAttribute('data-open-page'));
+    });
   });
 
   // Breadcrumb navigation & reliable local pop-stack (uses parentPageId fallback!)
@@ -2543,20 +2779,75 @@ function bindEvents() {
   document.querySelectorAll('[data-mm-act]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const act = btn.getAttribute('data-mm-act');
-      if (act === 'zoom-in') mindmapCanvasHandle?.zoomBy(1.22);
-      else if (act === 'zoom-out') mindmapCanvasHandle?.zoomBy(0.82);
+      if (act === 'zoom-in') mindmapCanvasHandle?.zoomBy(1.25);
+      else if (act === 'zoom-out') mindmapCanvasHandle?.zoomBy(0.8);
       else if (act === 'fit') {
         mindmapCanvasHandle?.fitToViewport();
         if (mindmapCanvasHandle) state.mindmapTransform = mindmapCanvasHandle.getTransform();
+      } else if (act === 'depth-2') {
+        const byDepth = state.summaryMeta?.branchIdsByDepth || {};
+        state.collapsedMindmapIds.clear();
+        for (const [depStr, ids] of Object.entries(byDepth)) {
+          if (Number(depStr) >= 2 && Array.isArray(ids)) {
+            for (const id of ids) state.collapsedMindmapIds.add(id);
+          }
+        }
+        void loadSummaryMapIfNeeded({ preserveViewport: false });
       } else if (act === 'expand-all') {
         state.collapsedMindmapIds.clear();
         void loadSummaryMapIfNeeded({ preserveViewport: false });
       }
     });
   });
+  const bindMindmapSearch = (elId) => {
+    const inp = document.getElementById(elId);
+    if (!inp) return;
+    inp.addEventListener('input', (e) => {
+      state.mindmapSearch = e.target.value;
+    });
+    inp.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      const q = inp.value.trim().toLowerCase();
+      if (!q) return;
+      const list = state.summaryMeta?.searchableTopics || (ws?.subject?.topics || []);
+      const hit = list.find((t) => String(t.topic || '').toLowerCase().includes(q));
+      if (!hit) {
+        showToast(`导图中未找到包含「${inp.value.trim()}」的知识点`);
+        return;
+      }
+      const ancestors = state.summaryMeta?.topicAncestors?.[hit.topic] || [];
+      let changedCollapse = false;
+      for (const bid of ancestors) {
+        if (state.collapsedMindmapIds.has(bid)) {
+          state.collapsedMindmapIds.delete(bid);
+          changedCollapse = true;
+        }
+      }
+      state.mindmapLeafTopic = hit.topic;
+      if (changedCollapse) {
+        state.pendingFocusTopic = hit.topic;
+        void loadSummaryMapIfNeeded({ preserveViewport: true });
+      } else {
+        mindmapCanvasHandle?.focusTopic?.(hit.topic, { targetScale: 1.15 });
+        if (mindmapCanvasHandle) state.mindmapTransform = mindmapCanvasHandle.getTransform();
+        render();
+      }
+    });
+  };
+  bindMindmapSearch('mm-search-input-inline');
+  bindMindmapSearch('mm-search-input-fs');
+  document.querySelectorAll('[data-open-note-slug]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nSlug = btn.getAttribute('data-open-note-slug');
+      const note = (ws?.detailNotes || []).find((n) => n.slug === nSlug);
+      if (note) openModal(`📄 要点笔记：${note.topic}`, renderMarkdown(note.content));
+    });
+  });
   document.getElementById('btn-zoom-summary')?.addEventListener('click', () => {
     if (!state.summarySvg) return;
     state.mindmapTransform = null; // refit cleanly for true 100% fullscreen viewport
+    state.mindmapLeafTopic = '';
     state.mindmapFullscreen = true;
     render();
   });
@@ -2645,27 +2936,25 @@ function bindEvents() {
     btn.addEventListener('click', () => openPageById(slug, btn.getAttribute('data-jump-page'), true));
   });
 
-  // Detail note modal viewer
+  // Detail note modal viewer (complete Markdown rendering, zero raw `**` / `###` leakage!)
   const openNoteBySlug = (noteSlug) => {
     const note = (ws?.detailNotes || []).find((n) => n.slug === noteSlug);
     if (!note) return;
-    openModal(
-      `📄 要点笔记：${note.topic}`,
-      `<div style="white-space:pre-wrap;font-size:13.5px;line-height:1.7">${fmtRich(note.content)}</div>`
-    );
+    openModal(`📄 要点笔记：${note.topic}`, renderMarkdown(note.content));
   };
   document.getElementById('btn-view-detail-note')?.addEventListener('click', (e) => {
     openNoteBySlug(e.currentTarget.getAttribute('data-note-slug'));
   });
 
-  // Review view events (3 tabs: review_cards | mistake_cards | notes + discreet export button)
+  // Review view events (2 pure tabs: review_cards | mistake_cards + discreet export button)
   document.querySelectorAll('[data-review-sub]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.reviewSub = btn.getAttribute('data-review-sub');
+      state.flashFilter = 'due';
       state.flashIdx = 0;
       state.flashFlipped = false;
+      state.retestCardId = '';
       render();
-      if (state.reviewSub === 'notes') loadModelsIfNeeded();
     });
   });
   document.getElementById('btn-open-export-modal')?.addEventListener('click', () => openExportModal());
@@ -2674,8 +2963,31 @@ function bindEvents() {
       state.flashFilter = btn.getAttribute('data-flash-filter');
       state.flashIdx = 0;
       state.flashFlipped = false;
+      state.retestCardId = '';
       render();
     });
+  });
+  document.querySelectorAll('[data-toggle-bank-id]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const id = el.getAttribute('data-toggle-bank-id');
+      if (!id) return;
+      if (state.expandedBankIds.has(id)) state.expandedBankIds.delete(id);
+      else state.expandedBankIds.add(id);
+      render();
+    });
+  });
+  document.querySelectorAll('[data-retest-card-id]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.retestCardId = btn.getAttribute('data-retest-card-id') || '';
+      state.flashFlipped = false;
+      render();
+    });
+  });
+  document.getElementById('btn-exit-retest')?.addEventListener('click', () => {
+    state.retestCardId = '';
+    state.flashFlipped = false;
+    render();
   });
   document.getElementById('flashcard-box')?.addEventListener('click', (e) => {
     if (e.target.closest?.('button')) return;
@@ -2700,9 +3012,9 @@ function bindEvents() {
       try {
         const snap = await callServer('app_review_flashcard', { slug, cardId, outcome });
         state.flashFlipped = false;
-        if (state.flashFilter === 'all') state.flashIdx += 1;
+        state.retestCardId = '';
         applyWorkspacePayload(snap, { preserveView: true });
-        showToast(outcome === 'good' ? '🟢 已记录，系统将按遗忘曲线自动安排下次复习' : '🔴 已记下，之后会更早抽查这张卡');
+        showToast(outcome === 'good' ? '🟢 已记录，系统将按遗忘曲线自动安排下次复习' : '🔴 已记下，之后会更早强化这张卡');
       } catch (err) {
         showToast(`更新闪卡失败：${err?.message || err}`, { isError: true });
       }
@@ -2717,7 +3029,7 @@ function bindEvents() {
       try {
         const snap = await callServer('app_review_mistake', { slug, mistakeId, outcome });
         state.flashFlipped = false;
-        if (state.flashFilter === 'all') state.flashIdx += 1;
+        state.retestCardId = '';
         applyWorkspacePayload(snap, { preserveView: true });
         showToast(
           outcome === 'resolved'
@@ -2729,51 +3041,6 @@ function bindEvents() {
       } catch (err) {
         showToast(`更新错题失败：${err?.message || err}`, { isError: true });
       }
-    });
-  });
-
-  // Unified Notes search, filter & clean clickable card modal
-  document.getElementById('model-search-input')?.addEventListener('input', (e) => {
-    state.modelSearch = e.target.value;
-    const pos = e.target.selectionStart;
-    render();
-    const el = document.getElementById('model-search-input');
-    if (el) {
-      el.focus();
-      el.setSelectionRange(pos, pos);
-    }
-  });
-  document.querySelectorAll('[data-kb-filter]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.kbFilter = btn.getAttribute('data-kb-filter');
-      render();
-    });
-  });
-  document.querySelectorAll('[data-open-kb-idx]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const idx = Number(btn.getAttribute('data-open-kb-idx'));
-      const q = state.modelSearch.trim().toLowerCase();
-      const filteredKb = buildUnifiedKnowledgeCards(ws).filter((item) => {
-        if (state.kbFilter === 'diagram' && !item.svg) return false;
-        if (state.kbFilter === 'note' && !item.note) return false;
-        if (!q) return true;
-        return `${item.title} ${item.topic} ${item.summary} ${item.note?.content || ''}`.toLowerCase().includes(q);
-      });
-      const item = filteredKb[idx];
-      if (!item) return;
-      const bodyParts = [];
-      const diagrams = item.svgs?.length ? item.svgs : item.svg ? [{ title: item.title, svg: item.svg }] : [];
-      diagrams.forEach((dg, di) => {
-        bodyParts.push(
-          `${diagrams.length > 1 ? `<h4 style="margin:4px 0 6px;font-size:13px;color:var(--ol-muted)">${esc(dg.title)}</h4>` : ''}<div class="svg-stage">${prefixLocalSvg(dg.svg, `modal_kb_${di}`)}</div>`
-        );
-      });
-      if (item.note) {
-        bodyParts.push(`<div style="white-space:pre-wrap;font-size:13.5px;line-height:1.75">${fmtRich(item.note.content)}</div>`);
-      } else if (item.summary) {
-        bodyParts.push(`<p style="font-size:13.5px;color:var(--ol-muted);white-space:pre-wrap">${fmtRich(item.summary)}</p>`);
-      }
-      openModal(`📚 ${item.title}`, bodyParts.join(''));
     });
   });
 
@@ -2841,13 +3108,18 @@ function bindEvents() {
 function computeSelectionBlockAndOccurrence(sel, text) {
   const range = sel.getRangeAt(0);
   const startNode = range.startContainer.nodeType === 3 ? range.startContainer.parentElement : range.startContainer;
-  const blockEl = startNode?.closest?.('[data-block-id]');
-  if (!blockEl) return { blockId: '', occurrence: 0 };
+  const endNode = range.endContainer.nodeType === 3 ? range.endContainer.parentElement : range.endContainer;
+  const startBlock = startNode?.closest?.('[data-block-id]');
+  const endBlock = endNode?.closest?.('[data-block-id]');
+  // Cross-block selection: treat as unanchored quote so margin notes never mis-bind to the first block!
+  if (!startBlock || (endBlock && startBlock !== endBlock)) {
+    return { blockId: '', occurrence: 0 };
+  }
 
-  const blockId = blockEl.getAttribute('data-block-id') || '';
+  const blockId = startBlock.getAttribute('data-block-id') || '';
   try {
     const prefixRange = document.createRange();
-    prefixRange.selectNodeContents(blockEl);
+    prefixRange.selectNodeContents(startBlock);
     prefixRange.setEnd(range.startContainer, range.startOffset);
     const beforeText = prefixRange.toString();
     let count = 0;
@@ -2933,19 +3205,32 @@ document.addEventListener('mouseup', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+  const tag = e.target?.tagName || '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
+  // Esc priority: modal -> mindmap leaf card -> fullscreen mindmap -> overlay history drawer
+  if (e.key === 'Escape' && state.modal) {
+    state.modal = null;
+    render();
+    return;
+  }
+  if (e.key === 'Escape' && state.view === 'map' && state.mindmapLeafTopic) {
+    if (mindmapCanvasHandle) state.mindmapTransform = mindmapCanvasHandle.getTransform();
+    state.mindmapLeafTopic = '';
+    render();
+    return;
+  }
   if (e.key === 'Escape' && state.mindmapFullscreen) {
     state.mindmapTransform = null;
     state.mindmapFullscreen = false;
     render();
     return;
   }
-  // Esc closes modals only (popover stays open until user clicks elsewhere)
-  if (e.key === 'Escape' && state.modal) {
-    state.modal = null;
+  if (e.key === 'Escape' && state.view === 'learn' && state.treeOpen) {
+    state.treeOpen = false;
     render();
     return;
   }
+  if (tag === 'BUTTON' || tag === 'A') return;
   if (state.view === 'learn' && state.workspace?.activePage?.svg) {
     const total = getStepCount(state.workspace.activePage);
     if (total > 1) {
@@ -3013,7 +3298,7 @@ async function boot() {
     return;
   }
 
-  mcpApp = new App({ name: 'Omni-Learn Studio', version: '1.5.0' }, {});
+  mcpApp = new App({ name: 'Omni-Learn Studio', version: '2.0.0' }, {});
 
   // Register ALL handlers BEFORE connect() per MCP Apps specification
   mcpApp.ontoolinput = ({ arguments: args } = {}) => {

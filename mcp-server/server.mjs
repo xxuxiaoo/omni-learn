@@ -18,11 +18,13 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { assertValidId, assertValidSlug } from './sanitize.mjs';
 import {
+  LEGACY_MODULE_PREFIX,
   addMarginNote,
   addMistake,
   bumpWorkspaceRevision,
   expandMarginNoteToPage,
   getFullWorkspaceSnapshot,
+  getOutlineTopBranches,
   getPage,
   getWarmupPack,
   getWorkspaceRevision,
@@ -33,7 +35,10 @@ import {
   listModels,
   listSubjects,
   loadState,
+  normalizeEscapedNewlines,
+  normalizePathSegments,
   readProfile,
+  reconcilePathToOutline,
   resolveHome,
   reviewFlashcard,
   reviewMistake,
@@ -172,6 +177,67 @@ function prevalidatePublishArgs(home, args) {
   return true;
 }
 
+const WORDING_RULES = [
+  [/(冷酷引力|一刀劈清|劈开|外壳|铁笼|关进笼子|像冰块|拖着旧尾巴|拍脑袋|做梦！|红旗变色|拆笼)/gu,
+    'Use literal terms and describe the mechanism directly.'],
+  [/(供少涨|货多跌|0人手|3人月|靠砸价破产事后调工时)/gu,
+    'Spell out the quantities, conditions, and causal relationship in full sentences.'],
+  [/像[^，。；\n]{1,12}一样/gu, 'Use literal terms and describe the mechanism directly.'],
+];
+
+function lintWording(value, field, warnings) {
+  if (typeof value === 'string') {
+    const text = normalizeEscapedNewlines(value);
+    for (const [pattern, suggestion] of WORDING_RULES) {
+      const matches = new Set(Array.from(text.matchAll(pattern), ([match]) => match));
+      for (const match of matches) warnings.push(`${field}: ${JSON.stringify(match)}. ${suggestion}`);
+    }
+  } else if (Array.isArray(value)) {
+    value.forEach((entry, index) => lintWording(entry, `${field}[${index}]`, warnings));
+  } else if (value && typeof value === 'object') {
+    for (const [key, entry] of Object.entries(value)) lintWording(entry, `${field}.${key}`, warnings);
+  }
+}
+
+export function lintStudioSubmission({
+  profile = '', state = null, page = null, marginNote = null, memoryUpdates = [], isNewPage = true,
+} = {}) {
+  const warnings = [];
+  if (/零比喻|严禁使用.*比喻/u.test(profile)) {
+    const fields = {
+      'page.summary': page?.summary,
+      'page.whitebox': page?.whitebox,
+      'page.svg': page?.svg,
+      'page.steps': page?.steps,
+      'marginNote.explanation': marginNote?.explanation,
+      'marginNote.miniSvg': marginNote?.miniSvg,
+    };
+    for (const [field, value] of Object.entries(fields)) lintWording(value, field, warnings);
+  }
+
+  if (isNewPage && page?.kind === 'whiteboard' && !normalizeEscapedNewlines(page.microCheck?.prompt).trim()) {
+    warnings.push('Missing page.microCheck (30s micro-output check required for whiteboard lessons)');
+  }
+  if (/^(现在顺了吗|看懂区别了吗|明白了吗|想一想|你觉得呢|是不是一模一样)/u.test(String(marginNote?.question || '').trimStart())) {
+    warnings.push('marginNote.question appears to be an AI-generated rhetorical prompt; leave empty unless user explicitly typed a question');
+  }
+
+  for (const [index, update] of (Array.isArray(memoryUpdates) ? memoryUpdates : []).entries()) {
+    const [rawTop] = normalizePathSegments(update?.path, update?.module);
+    const prefix = rawTop.match(LEGACY_MODULE_PREFIX);
+    if (prefix) {
+      const [cleaned] = reconcilePathToOutline(update?.path, update?.module, state?.outline);
+      warnings.push(`memoryUpdates[${index}]: Legacy module prefix ${JSON.stringify(prefix[0].trim())} auto-cleaned. Reuse ${JSON.stringify(cleaned)} in path[0].`);
+    } else {
+      const modulePrefix = String(update?.module || '').trim().match(LEGACY_MODULE_PREFIX);
+      if (modulePrefix) {
+        warnings.push(`memoryUpdates[${index}].module: Legacy module prefix ${JSON.stringify(modulePrefix[0].trim())} ignored because path[0] takes precedence. Omit module when path is supplied.`);
+      }
+    }
+  }
+  return warnings;
+}
+
 const STUDIO_INPUT_SCHEMA = {
   slug: z.string().optional().describe('科目代号（小写字母/数字/连字符，如 distributed-systems）；留空打开最近科目'),
   view: z.enum(['learn', 'map', 'review']).optional().describe('要切换到的视图：learn / map / review'),
@@ -182,7 +248,7 @@ const STUDIO_INPUT_SCHEMA = {
       mode: z.enum(['theory', 'tech', 'defense', 'plan']).optional(),
       goal: z.string().optional(),
       deadline: z.string().optional(),
-      outline: z.array(z.array(z.string())).optional().describe('学科多级骨架分支，如 [["计算机网络"],["分布式系统"]]'),
+      outline: z.array(z.array(z.string())).optional().describe('学科多级骨架分支，如 [["马克思主义哲学"],["政治经济学"]]'),
     })
     .optional()
     .describe('科目不存在时自动初始化'),
@@ -374,7 +440,7 @@ const STUDIO_INPUT_SCHEMA = {
         path: z
           .array(z.string())
           .optional()
-          .describe('多级学科知识路径（支持 1-7+ 级），如 ["计算机网络", "传输层协议"]'),
+          .describe('多级学科知识路径（支持 1-7+ 级），如 ["政治经济学", "商品与价值"]'),
         notes: z.string().optional(),
         source: z.string().optional(),
         prerequisites: z.array(z.string()).optional(),
@@ -543,6 +609,10 @@ export function createOmniLearnServer({ home: explicitHome, appHtmlPath } = {}) 
       ];
       if (state) {
         lines.push('', `Active subject: ${state.slug} (${state.title}) | goal: ${state.goal || '-'}`);
+        if (state.outline?.length) {
+          const topBranches = getOutlineTopBranches(state.outline);
+          lines.push(`Canonical outline (MUST reuse these top-level branches in memoryUpdates[].path; NEVER invent "模块X：" prefixes): ${JSON.stringify(topBranches)}`);
+        }
         if (state.traceStack?.length) {
           lines.push(
             `Trace stack: ${state.traceStack.map((x) => `${x.level ? `[${x.level}]` : ''}${x.topic}${x.pageId ? `(${x.pageId})` : ''}`).join(' > ')}`
@@ -610,6 +680,8 @@ export function createOmniLearnServer({ home: explicitHome, appHtmlPath } = {}) 
       let focusPageId = args.pageId || '';
       let focusNoteId = '';
       let targetSlug = args.slug || '';
+      let isNewPage = false;
+      let submittedPage = args.page;
 
       if (isMutation) {
         targetSlug = args.slug;
@@ -629,7 +701,9 @@ export function createOmniLearnServer({ home: explicitHome, appHtmlPath } = {}) 
         }
 
         if (args.page) {
+          isNewPage = !args.page.id || !getPage(home, targetSlug, args.page.id);
           const saved = savePage(home, targetSlug, args.page, d);
+          submittedPage = { ...args.page, kind: saved.kind, microCheck: saved.microCheck };
           focusPageId = saved.id;
           actions.push(`page:${saved.kind}:${saved.id}`);
         }
@@ -733,8 +807,25 @@ export function createOmniLearnServer({ home: explicitHome, appHtmlPath } = {}) 
           ? `已打开 Omni-Learn 工作台：${activeState.title}（${activeState.topics.length} 知识点 · 视图=${resolvedView}）`
           : '已打开 Omni-Learn 工作台（当前尚无科目，开始第一课后自动建档）。';
 
+      let profile = '';
+      if (resolvedSlug && (args.page || args.marginNote)) {
+        try {
+          profile = readProfile(home, resolvedSlug);
+        } catch {
+          // An unavailable profile must not turn a successful publication into an error.
+        }
+      }
+      const warnings = lintStudioSubmission({
+        profile,
+        state: activeState,
+        page: submittedPage,
+        marginNote: args.marginNote,
+        memoryUpdates: args.memoryUpdates,
+        isNewPage,
+      });
+      const text = warnings.length ? `${msg}\n\n[QUALITY-LINT WARNINGS]\n- ${warnings.join('\n- ')}` : msg;
       return {
-        content: [{ type: 'text', text: msg }],
+        content: [{ type: 'text', text }],
         structuredContent: pointerPayload,
       };
     }

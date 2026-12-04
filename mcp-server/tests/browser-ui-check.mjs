@@ -685,6 +685,8 @@ async function run() {
       const wbShellEl = document.querySelector('.whiteboard-shell');
       const proseBeforeDiagram = Boolean(manualEl && wbShellEl && (manualEl.compareDocumentPosition(wbShellEl) & Node.DOCUMENT_POSITION_FOLLOWING));
       const hasMicroCheck = Boolean(document.getElementById('micro-check-card'));
+      const stepCardCount = document.querySelectorAll('[data-block-id="wb_derivation"] .step-prose-card').length;
+      const topbarHasReadingBtn = Boolean(document.querySelector('.topbar #btn-open-reading-modal'));
       const gatePrimaryCount = document.querySelectorAll('.gate-strip .primary-btn').length;
       const hasGateMore = Boolean(document.querySelector('.gate-strip .gate-more'));
       const colorTags = document.querySelectorAll('[data-set-tag]').length;
@@ -693,7 +695,7 @@ async function run() {
       const notesFloatHidden = Boolean(document.querySelector('#notes-float-card.hidden'));
       const notesBtnText = document.getElementById('btn-toggle-notes')?.textContent || '';
       const gateMoreText = document.querySelector('.gate-more summary')?.textContent?.trim() || '';
-      return { treeCollapsed: tree?.classList.contains('collapsed'), bg, say1, say2, overflow, derivMarks, derivText, prem0Text, hasWarmup, prereqCount, contrastRows, proseBeforeDiagram, hasMicroCheck, gatePrimaryCount, hasGateMore, colorTags, hasStarBtn, hasBlackboxRow, notesFloatHidden, notesBtnText, gateMoreText };
+      return { treeCollapsed: tree?.classList.contains('collapsed'), bg, say1, say2, overflow, derivMarks, derivText, prem0Text, hasWarmup, prereqCount, contrastRows, proseBeforeDiagram, hasMicroCheck, stepCardCount, topbarHasReadingBtn, gatePrimaryCount, hasGateMore, colorTags, hasStarBtn, hasBlackboxRow, notesFloatHidden, notesBtnText, gateMoreText };
     `);
     assert.equal(lightCheck.treeCollapsed, true, 'Left tree drawer must start collapsed');
     assert.match(lightCheck.bg, /^rgb\(/, `Translucent host --ol-surface must synthesize to opaque rgb(), got ${lightCheck.bg}`);
@@ -702,6 +704,8 @@ async function run() {
     assert.equal(lightCheck.contrastRows, 2, 'Contrast table must render 2 comparison rows');
     assert.equal(lightCheck.proseBeforeDiagram, true, 'Default learning flow must put manual prose BEFORE diagram');
     assert.equal(lightCheck.hasMicroCheck, true, '30s micro-output check card must render inline at lesson bottom');
+    assert.ok(lightCheck.stepCardCount >= 2, `Step-prose derivation must render airy .step-prose-card blocks, got ${lightCheck.stepCardCount}`);
+    assert.equal(lightCheck.topbarHasReadingBtn, false, 'Topbar must NOT contain jarring reading button (relocated to overlay drawer footer)');
     assert.equal(lightCheck.gatePrimaryCount, 0, 'Pending micro-check must gate the bottom skip button to prevent passive skimming');
     assert.equal(lightCheck.say1, '1');
     assert.equal(lightCheck.say2, '0');
@@ -737,12 +741,12 @@ async function run() {
     assert.equal(step2Check.say2, '1', 'Current data-say="2" must highlight at 1');
     if (SHOT_DIR) await cdp.screenshot(path.join(SHOT_DIR, '01-learn-whiteboard-light.png'));
 
-    // 1a. CRITICAL v1.5 UX CHECK (Screenshot 1 fix): scroll down to counterExample & select >200-char multi-line paragraph -> ZERO scroll jump, popover appears ABOVE line 1!
+    // 1a. CRITICAL v2.0 UX CHECK: scroll down to counterExample & select >200-char multi-line paragraph -> ZERO scroll jump, popover appears ABOVE line 1 with [旁白速解 | 追根深挖 | 引用], plus multi-quote dock!
     const scrollSelectCheck = await cdp.evalJson(`
       const mainStage = document.querySelector('.main-stage');
       mainStage.scrollTop = 220;
       const beforeScroll = mainStage.scrollTop;
-      const counterBox = document.querySelector('[data-block-id="wb_counter"] .manual-prose');
+      const counterBox = document.querySelector('[data-block-id="wb_counter"] .manual-prose') || document.querySelector('[data-block-id="wb_counter"]');
       const range = document.createRange();
       range.selectNodeContents(counterBox);
       const sel = window.getSelection();
@@ -756,15 +760,11 @@ async function run() {
       const afterScroll = mainStage.scrollTop;
       const hasQuote = Boolean(pop?.querySelector('.pop-quote'));
       const hasCloseX = Boolean(pop?.querySelector('#btn-pop-close'));
-      const hasDefaultInput = Boolean(pop?.querySelector('#pop-question-input'));
       const btnTexts = [...(pop?.querySelectorAll('button') || [])].map((b) => b.textContent.trim());
       mainStage.scrollTop = beforeScroll + 20;
       mainStage.dispatchEvent(new Event('scroll'));
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       const stillOpenAfterScrollAndEsc = Boolean(document.querySelector('#float-popover:not(.hidden)'));
-      document.getElementById('btn-pop-toggle-input').click();
-      const hasInputAfterPencil = Boolean(document.getElementById('pop-question-input'));
-      const scrollAfterPencil = mainStage.scrollTop;
       return {
         beforeScroll,
         afterScroll,
@@ -773,25 +773,55 @@ async function run() {
         aboveFirstLine: popRect ? popRect.bottom <= firstRect.top + 8 : false,
         hasQuote,
         hasCloseX,
-        hasDefaultInput,
         btnTexts,
         stillOpenAfterScrollAndEsc,
-        hasInputAfterPencil,
-        scrollAfterPencil,
       };
     `);
     assert.ok(scrollSelectCheck.selLen >= 200, `Expected >200-char long paragraph selection, got ${scrollSelectCheck.selLen}`);
     assert.equal(scrollSelectCheck.afterScroll, scrollSelectCheck.beforeScroll, 'Selecting long paragraph must NEVER jump scrollTop!');
-    assert.equal(scrollSelectCheck.hasPop, true, 'Long >200-char paragraph selection MUST open popover (fixed 140-char cap bug!)');
+    assert.equal(scrollSelectCheck.hasPop, true, 'Long >200-char paragraph selection MUST open popover');
     assert.equal(scrollSelectCheck.aboveFirstLine, true, 'Multi-line selection popover must anchor right ABOVE the first line');
     assert.equal(scrollSelectCheck.hasQuote, false, 'Popover must NOT duplicate selected quote text');
     assert.equal(scrollSelectCheck.hasCloseX, false, 'Popover must NOT have an X close button');
-    assert.equal(scrollSelectCheck.hasDefaultInput, false, 'Option-A popover must hide input until pencil clicked');
-    assert.deepEqual(scrollSelectCheck.btnTexts, ['💬 旁白速解', '🔎 追根深挖', '✏️']);
+    assert.deepEqual(scrollSelectCheck.btnTexts, ['💬 旁白速解', '🔎 追根深挖', '📎 引用']);
     assert.equal(scrollSelectCheck.stillOpenAfterScrollAndEsc, true, 'Scroll and Esc must NOT dismiss popover');
-    assert.equal(scrollSelectCheck.hasInputAfterPencil, true, 'Clicking pencil must reveal 1-line input');
-    assert.equal(scrollSelectCheck.scrollAfterPencil, scrollSelectCheck.beforeScroll + 20, 'Expanding input must not jump scroll');
     if (SHOT_DIR) await cdp.screenshot(path.join(SHOT_DIR, '02-scrolled-long-selection-popover.png'));
+
+    // Test multi-quote dock: quote 2 selections -> add custom question -> send [OMNI-MARGIN-BATCH]
+    await cdp.evalJson('document.getElementById("btn-pop-quote").click();');
+    await delay(120);
+    await cdp.evalJson(`
+      const premEl = document.querySelector('[data-block-id="wb_premises"] li');
+      const r2 = document.createRange();
+      r2.selectNodeContents(premEl);
+      const s2 = window.getSelection();
+      s2.removeAllRanges();
+      s2.addRange(r2);
+      premEl.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    `);
+    await delay(100);
+    await cdp.evalJson('document.getElementById("btn-pop-quote").click();');
+    await delay(120);
+    const quoteDockCheck = await cdp.evalJson(`
+      const dock = document.querySelector('#quote-dock:not(.hidden)');
+      const chips = document.querySelectorAll('#quote-dock .quote-chip').length;
+      const inp = document.getElementById('quote-question-input');
+      if (inp) {
+        inp.value = '这两处放在一起看有什么因果关系？';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      return { visible: Boolean(dock), chips };
+    `);
+    assert.equal(quoteDockCheck.visible, true, 'Multi-quote dock must appear after clicking 📎 引用');
+    assert.equal(quoteDockCheck.chips, 2, 'Multi-quote dock must hold 2 queued quotes');
+    if (SHOT_DIR) await cdp.screenshot(path.join(SHOT_DIR, '02a-v20-multi-quote-dock.png'));
+    await cdp.evalJson('document.getElementById("btn-send-quotes").click();');
+    await delay(140);
+    const batchMsg = sentMessages[sentMessages.length - 1];
+    assert.match(batchMsg, /\[OMNI-MARGIN-BATCH/, 'Multi-quote dock must send [OMNI-MARGIN-BATCH] for >=2 quotes');
+    assert.match(batchMsg, /这两处放在一起看有什么因果关系/);
+    const dockClosedAfterSend = await cdp.evalJson('return Boolean(document.querySelector("#quote-dock.hidden"));');
+    assert.equal(dockClosedAfterSend, true, 'Quote dock must clear and hide after sending');
 
     // Defer micro-check (honest debt path) -> unlocks gate bar without raising topic level; also verify micro-check submit
     await cdp.evalJson('document.querySelector(".page-title").dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));');
@@ -830,12 +860,35 @@ async function run() {
     await delay(150);
     assert.match(sentMessages[sentMessages.length - 1], /\[OMNI-ROADMAP-START/);
 
-    // Test topbar '📄 精读' modal -> sends [OMNI-READ-INPUT]
+    // Test overlay Learning History drawer (must NOT squeeze .main-stage width!) + relocated reading modal entry
+    const mainWidthBeforeDrawer = await cdp.evalJson('return document.querySelector(".main-stage").getBoundingClientRect().width;');
+    await cdp.evalJson('document.getElementById("btn-toggle-tree").click();');
+    await delay(160);
+    const overlayDrawerCheck = await cdp.evalJson(`
+      const drawer = document.querySelector('.tree-drawer');
+      const backdrop = document.getElementById('tree-backdrop');
+      const mainW = document.querySelector('.main-stage').getBoundingClientRect().width;
+      const cs = drawer ? getComputedStyle(drawer) : null;
+      return {
+        isOpen: Boolean(drawer && !drawer.classList.contains('collapsed')),
+        position: cs?.position || '',
+        backdropVisible: Boolean(backdrop && !backdrop.classList.contains('hidden')),
+        mainW,
+        hasReadingBtnInsideDrawer: Boolean(drawer?.querySelector('#btn-open-reading-modal')),
+      };
+    `);
+    assert.equal(overlayDrawerCheck.isOpen, true, 'Learning History drawer must open cleanly');
+    assert.equal(overlayDrawerCheck.position, 'absolute', 'Learning History drawer must be an overlay (position: absolute)');
+    assert.equal(overlayDrawerCheck.backdropVisible, true, 'Overlay drawer must show clickable translucent backdrop');
+    assert.ok(Math.abs(overlayDrawerCheck.mainW - mainWidthBeforeDrawer) <= 1, `Overlay drawer must NEVER squeeze .main-stage width (${mainWidthBeforeDrawer} vs ${overlayDrawerCheck.mainW})`);
+    assert.equal(overlayDrawerCheck.hasReadingBtnInsideDrawer, true, 'Reading import CTA must live cleanly at drawer bottom');
+    if (SHOT_DIR) await cdp.screenshot(path.join(SHOT_DIR, '02d-v20-overlay-history-drawer.png'));
+
     await cdp.evalJson('document.getElementById("btn-open-reading-modal").click();');
     await delay(120);
     await cdp.evalJson(`
-      document.getElementById('read-source-title').value = 'Raft 论文第 5.2 节';
-      document.getElementById('read-source-text').value = '候选者获得多数节点的选票后当选。每个节点在同一任期内至多投一票。';
+      document.getElementById('read-source-title').value = 'Raft Consensus Paper Section 5';
+      document.getElementById('read-source-text').value = 'Raft achieves consensus by first electing a distinguished leader, then giving the leader complete responsibility for managing the replicated log.';
       document.getElementById('btn-submit-reading-input').click();
     `);
     await delay(150);
@@ -981,7 +1034,7 @@ async function run() {
     await cdp.evalJson(`document.querySelector('[data-open-page="${retellPageId}"]').click();`);
     await delay(240);
     const retellAutoTag = await cdp.evalJson('return document.querySelector(".retell-col.corrected")?.textContent || "";');
-    assert.match(retellAutoTag, /已自动收进图解库/);
+    assert.match(retellAutoTag, /已自动归档/);
     if (SHOT_DIR) await cdp.screenshot(path.join(SHOT_DIR, '03-learn-retell-diff-dark.png'));
 
     // Restore light theme via real applyHostContext for Map & Review
@@ -1044,73 +1097,129 @@ async function run() {
     await cdp.evalJson('document.querySelector(\'[data-view="map"]\').click();');
     await delay(150);
     await cdp.evalJson('document.querySelector(\'[data-map-sub="summary"]\').click();');
-    await delay(280);
+    await delay(300);
     const mmCheck = await cdp.evalJson(`
       const vp = document.querySelector('#mindmap-stage .mm-canvas-viewport');
-      const layer = document.querySelector('#mindmap-stage .mm-canvas-layer');
-      const beforeTf = layer?.style.transform || '';
+      const svg = document.querySelector('#mindmap-stage svg');
+      const hasLegacyLayer = Boolean(document.querySelector('#mindmap-stage .mm-canvas-layer'));
+      const beforeVb = svg?.getAttribute('viewBox') || '';
       const rect = vp.getBoundingClientRect();
-      // Real left-button drag across canvas (including over text!) -> MUST pan with ZERO text selection!
+      // Real left-button drag across native SVG viewBox canvas -> MUST pan viewBox with ZERO text selection!
       vp.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: rect.left + 200, clientY: rect.top + 140, bubbles: true, cancelable: true }));
       window.dispatchEvent(new MouseEvent('mousemove', { button: 0, clientX: rect.left + 320, clientY: rect.top + 210, bubbles: true, cancelable: true }));
       window.dispatchEvent(new MouseEvent('mouseup', { button: 0, clientX: rect.left + 320, clientY: rect.top + 210, bubbles: true }));
-      const afterDragTf = layer?.style.transform || '';
+      const afterDragVb = svg?.getAttribute('viewBox') || '';
       const selectedAfterDrag = window.getSelection()?.toString() || '';
       // Real cursor-centered wheel zoom
       const zoomBefore = document.getElementById('mm-zoom-label-inline')?.textContent || '';
       vp.dispatchEvent(new WheelEvent('wheel', { deltaY: -180, clientX: rect.left + 260, clientY: rect.top + 160, bubbles: true, cancelable: true }));
+      const afterZoomVb = svg?.getAttribute('viewBox') || '';
       const zoomAfter = document.getElementById('mm-zoom-label-inline')?.textContent || '';
       return {
-        hasSvg: Boolean(document.querySelector('#mindmap-stage svg')),
+        hasSvg: Boolean(svg),
+        hasLegacyLayer,
         toggles: document.querySelectorAll('[data-mm-toggle]').length,
         topics: document.querySelectorAll('[data-mm-topic]').length,
-        dragged: beforeTf !== afterDragTf,
+        dragged: beforeVb !== afterDragVb,
+        zoomedVb: afterDragVb !== afterZoomVb,
         selectedAfterDrag,
         zoomChanged: zoomBefore !== zoomAfter,
       };
     `);
     assert.equal(mmCheck.hasSvg, true);
+    assert.equal(mmCheck.hasLegacyLayer, false, 'v2.0 native viewBox mindmap must NOT use rasterized .mm-canvas-layer');
     assert.ok(mmCheck.toggles >= 2, 'Interactive mindmap must have collapsible branches');
     assert.equal(mmCheck.topics, 3);
-    assert.equal(mmCheck.dragged, true, 'Left-drag must pan infinite mindmap canvas smoothly');
+    assert.equal(mmCheck.dragged, true, 'Left-drag must pan SVG viewBox smoothly');
+    assert.equal(mmCheck.zoomedVb, true, 'Wheel zoom must update SVG viewBox natively (crisp vector rendering)');
     assert.equal(mmCheck.selectedAfterDrag, '', 'Dragging mindmap must select ZERO text!');
-    assert.equal(mmCheck.zoomChanged, true, 'Mouse wheel must zoom mindmap smoothly');
+    assert.equal(mmCheck.zoomChanged, true, 'Mouse wheel must update zoom readout');
     if (SHOT_DIR) await cdp.screenshot(path.join(SHOT_DIR, '04b-map-xmind-tree.png'));
 
-    // Wait past post-drag synthetic-click suppression window, then click leaf topic -> pops in-canvas floating card!
+    // Wait past post-drag synthetic-click suppression window, then click leaf topic -> pops floating card NEXT TO THE NODE!
     await delay(110);
+    await cdp.evalJson('document.querySelector(\'[data-mm-act="fit"]\').click();');
+    await delay(120);
     await cdp.evalJson('document.querySelector(\'[data-mm-topic]\').dispatchEvent(new MouseEvent("click", { bubbles: true }));');
     await delay(180);
-    const leafCardVisible = await cdp.evalJson('return Boolean(document.querySelector("#mm-leaf-card:not(.hidden)"));');
-    assert.equal(leafCardVisible, true, 'Clicking a leaf topic on mindmap must pop floating mini-card in place');
+    const leafCardCheck = await cdp.evalJson(`
+      const card = document.querySelector('#mm-leaf-card:not(.hidden)');
+      const stage = document.getElementById('mindmap-stage');
+      const node = document.querySelector('[data-mm-topic]');
+      if (!card || !stage || !node) return { visible: false };
+      const cr = card.getBoundingClientRect();
+      const sr = stage.getBoundingClientRect();
+      const nr = node.getBoundingClientRect();
+      const horizGap = Math.min(Math.abs(cr.left - nr.right), Math.abs(nr.left - cr.right), Math.abs(cr.left - nr.left));
+      const vertDist = Math.abs(cr.top - nr.top);
+      return {
+        visible: true,
+        insideStage: cr.left >= sr.left && cr.right <= sr.right + 2 && cr.top >= sr.top && cr.bottom <= sr.bottom + 2,
+        nearNode: horizGap < 140 && vertDist < 180,
+        cardLeft: Math.round(cr.left - sr.left),
+        cardTop: Math.round(cr.top - sr.top),
+      };
+    `);
+    assert.equal(leafCardCheck.visible, true, 'Clicking a leaf topic on mindmap must pop floating mini-card');
+    assert.equal(leafCardCheck.insideStage, true, 'Node-adjacent floating card must stay inside stage bounds');
+    assert.equal(leafCardCheck.nearNode, true, `Floating card must anchor near the clicked node, got ${JSON.stringify(leafCardCheck)}`);
+    if (SHOT_DIR) await cdp.screenshot(path.join(SHOT_DIR, '04b2-map-node-adjacent-card.png'));
 
-    // Click true 100% fullscreen -> verify full viewport size + drag & wheel zoom work inside fullscreen + Esc exits!
+    // Test mindmap search + focus & zoom to ~240% to visually inspect native vector text crispness
+    await cdp.evalJson(`
+      document.getElementById('btn-close-mm-leaf')?.click();
+      const search = document.getElementById('mm-search-input-inline');
+      search.value = 'Quorum';
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+      search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    `);
+    await delay(180);
+    // Zoom in several times via toolbar '+' to verify ~240% crisp native SVG rendering
+    await cdp.evalJson(`
+      const zIn = document.querySelector('[data-mm-act="zoom-in"]');
+      for (let i = 0; i < 6; i++) zIn.click();
+    `);
+    await delay(180);
+    const highZoomCheck = await cdp.evalJson(`
+      const lbl = document.getElementById('mm-zoom-label-inline')?.textContent || '0%';
+      const pct = parseInt(lbl, 10) || 0;
+      const svg = document.querySelector('#mindmap-stage svg');
+      const tf = svg ? getComputedStyle(svg).transform : 'none';
+      return { pct, tf };
+    `);
+    assert.ok(highZoomCheck.pct >= 180, `Expected high zoom >= 180% for vector sharpness test, got ${highZoomCheck.pct}%`);
+    assert.equal(highZoomCheck.tf, 'none', `SVG must NEVER use CSS transform scaling (causes blur), got ${highZoomCheck.tf}`);
+    if (SHOT_DIR) await cdp.screenshot(path.join(SHOT_DIR, '04d-map-240pct-vector-sharp.png'));
+    await cdp.evalJson('document.querySelector(\'[data-mm-act="fit"]\').click();');
+    await delay(120);
+
+    // Click true 100% fullscreen -> verify full viewport size + viewBox drag & wheel zoom work inside fullscreen + Esc exits!
     await cdp.evalJson('document.getElementById("btn-zoom-summary").click();');
     await delay(220);
     const fsCheck = await cdp.evalJson(`
       const ov = document.getElementById('mm-fullscreen-overlay');
       const ovRect = ov ? ov.getBoundingClientRect() : { width: 0, height: 0 };
       const vp = ov?.querySelector('.mm-canvas-viewport');
-      const layer = ov?.querySelector('.mm-canvas-layer');
-      const beforeTf = layer?.style.transform || '';
+      const svg = ov?.querySelector('svg');
+      const beforeVb = svg?.getAttribute('viewBox') || '';
       const r = vp.getBoundingClientRect();
       vp.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: r.left + 240, clientY: r.top + 200, bubbles: true, cancelable: true }));
       window.dispatchEvent(new MouseEvent('mousemove', { button: 0, clientX: r.left + 390, clientY: r.top + 260, bubbles: true, cancelable: true }));
       window.dispatchEvent(new MouseEvent('mouseup', { button: 0, clientX: r.left + 390, clientY: r.top + 260, bubbles: true }));
-      const afterTf = layer?.style.transform || '';
+      const afterVb = svg?.getAttribute('viewBox') || '';
       const zBefore = document.getElementById('mm-zoom-label-fs')?.textContent || '';
       vp.dispatchEvent(new WheelEvent('wheel', { deltaY: -180, clientX: r.left + 300, clientY: r.top + 220, bubbles: true, cancelable: true }));
       const zAfter = document.getElementById('mm-zoom-label-fs')?.textContent || '';
       return {
         fullW: ovRect.width >= window.innerWidth - 2,
         fullH: ovRect.height >= window.innerHeight - 2,
-        dragged: beforeTf !== afterTf,
+        dragged: beforeVb !== afterVb,
         zoomed: zBefore !== zAfter,
         sel: window.getSelection()?.toString() || '',
       };
     `);
     assert.equal(fsCheck.fullW && fsCheck.fullH, true, 'Fullscreen mindmap must occupy true 100% viewport');
-    assert.equal(fsCheck.dragged, true, 'Fullscreen mindmap must support left-drag panning');
+    assert.equal(fsCheck.dragged, true, 'Fullscreen mindmap must support native viewBox left-drag panning');
     assert.equal(fsCheck.zoomed, true, 'Fullscreen mindmap must support cursor-centered wheel zoom');
     assert.equal(fsCheck.sel, '', 'Fullscreen mindmap drag must select ZERO text');
     if (SHOT_DIR) await cdp.screenshot(path.join(SHOT_DIR, '04c-map-true-fullscreen.png'));
@@ -1120,7 +1229,11 @@ async function run() {
     await delay(180);
     assert.equal(await cdp.evalJson('return Boolean(document.getElementById("mm-fullscreen-overlay"));'), false);
 
-    // Click branch toggle -> collapses subtree cleanly while preserving zoom/viewport!
+    // Test 展开到2级 button + Click branch toggle -> collapses subtree cleanly
+    await cdp.evalJson('document.querySelector(\'[data-mm-act="depth-2"]\').click();');
+    await delay(200);
+    await cdp.evalJson('document.querySelector(\'[data-mm-act="expand-all"]\').click();');
+    await delay(200);
     await cdp.evalJson('document.querySelector(\'[data-mm-toggle="br_Consensus"]\').dispatchEvent(new MouseEvent("click", { bubbles: true }));');
     await delay(250);
     const collapsedTopics = await cdp.evalJson('return document.querySelectorAll("[data-mm-topic]").length;');
@@ -1129,7 +1242,7 @@ async function run() {
     await cdp.evalJson('document.querySelector(\'[data-mm-toggle="br_Consensus"]\').dispatchEvent(new MouseEvent("click", { bubbles: true }));');
     await delay(250);
 
-    // 6. Review view: 3 exact tabs (复习闪卡 | 错题闪卡 | 笔记) + discreet ↓导出 button, 2-button zero-day cards
+    // 6. Review view: Strictly 2 tabs (复习闪卡 | 错题闪卡) + discreet ↓导出讲义 button; 今日待刷 vs 全部题库 browse bank!
     await cdp.evalJson('document.querySelector(\'[data-view="review"]\').click();');
     await delay(200);
     const revTabs = await cdp.evalJson(`
@@ -1139,7 +1252,7 @@ async function run() {
         revBtns: [...document.querySelectorAll('[data-review-card-outcome]')].map((b) => b.textContent.trim()),
       };
     `);
-    assert.deepEqual(revTabs.tabs, ['🔁 复习闪卡', '❌ 错题闪卡', '📚 笔记']);
+    assert.deepEqual(revTabs.tabs, ['🔁 复习闪卡', '❌ 错题闪卡'], 'Redundant 笔记 tab must be removed from Review view');
     assert.equal(revTabs.hasExportMini, true);
     assert.deepEqual(revTabs.revBtns, ['🔴 没记住', '🟢 记住了'], 'Review flashcards must have exactly 2 clean buttons with NO day labels');
     await cdp.evalJson('document.getElementById("flashcard-box").click();');
@@ -1149,6 +1262,32 @@ async function run() {
     await delay(250);
     const revAfterGood = await cdp.evalJson('return document.querySelector(".empty-hero")?.textContent || "";');
     assert.match(revAfterGood, /今天该复习的闪卡已全部刷完/);
+
+    // Switch to 全部题库 -> MUST render browse-bank list with ✓ 今日已刷 pill and ZERO rating buttons until clicking 重新自测!
+    await cdp.evalJson('document.querySelector(\'[data-flash-filter="all"]\').click();');
+    await delay(200);
+    const bankCheck = await cdp.evalJson(`
+      const items = document.querySelectorAll('.card-bank-item');
+      const pills = [...document.querySelectorAll('.card-status-pill')].map((p) => p.textContent.trim());
+      const ratingBtns = document.querySelectorAll('[data-review-card-outcome]').length;
+      document.querySelector('[data-toggle-bank-id]')?.click();
+      return { count: items.length, pills, ratingBtns };
+    `);
+    await delay(120);
+    const bankExpanded = await cdp.evalJson('return Boolean(document.querySelector(".card-bank-answer"));');
+    assert.ok(bankCheck.count >= 1, '全部题库 must list all flashcards in browse-bank view');
+    assert.ok(bankCheck.pills.some((p) => p.includes('今日已刷')), `Answered flashcard must show 今日已刷 badge, got ${JSON.stringify(bankCheck.pills)}`);
+    assert.equal(bankCheck.ratingBtns, 0, '全部题库 browse mode must NOT show active rating buttons directly');
+    assert.equal(bankExpanded, true, 'Clicking a card in 全部题库 must expand its answer inline');
+    if (SHOT_DIR) await cdp.screenshot(path.join(SHOT_DIR, '05b-v20-flashcard-browse-bank.png'));
+
+    // Click 重新自测 -> enters single-card practice mode with 2 rating buttons
+    await cdp.evalJson('document.querySelector("[data-retest-card-id]").click();');
+    await delay(160);
+    const retestBtns = await cdp.evalJson('return document.querySelectorAll("[data-review-card-outcome]").length;');
+    assert.equal(retestBtns, 2, 'Clicking 重新自测 must enter explicit single-card practice mode');
+    await cdp.evalJson('document.getElementById("btn-exit-retest").click();');
+    await delay(140);
 
     // Switch to 错题闪卡
     await cdp.evalJson('document.querySelector(\'[data-review-sub="mistake_cards"]\').click();');
@@ -1165,22 +1304,6 @@ async function run() {
     await delay(250);
     const mkAfterGood = await cdp.evalJson('return document.querySelector(".empty-hero")?.textContent || "";');
     assert.match(mkAfterGood, /今天该复习的错题已全部刷完/);
-
-    // Switch to 笔记 (unified clickable cards, zero internal buttons!)
-    await cdp.evalJson('document.querySelector(\'[data-review-sub="notes"]\').click();');
-    await delay(260);
-    const kbCheck = await cdp.evalJson(`
-      const cards = document.querySelectorAll('.kb-card');
-      return {
-        count: cards.length,
-        nestedBtns: document.querySelectorAll('.kb-card button').length,
-        firstTag: document.querySelector('.kb-card .kb-tag')?.textContent?.trim() || '',
-      };
-    `);
-    assert.ok(kbCheck.count >= 1, `Unified notes cards must render merged diagrams & notes, got ${kbCheck.count}`);
-    assert.equal(kbCheck.nestedBtns, 0, 'Unified clickable knowledge cards must have zero redundant inner buttons');
-    assert.equal(kbCheck.firstTag, '图解+笔记', 'Diagram + note on same topic must merge cleanly into 1 unified card');
-    if (SHOT_DIR) await cdp.screenshot(path.join(SHOT_DIR, '05b-review-unified-notes.png'));
 
     // Click discreet ↓导出 button -> opens export modal -> generates spacious HTML
     await cdp.evalJson('document.getElementById("btn-open-export-modal").click();');
@@ -1287,10 +1410,10 @@ async function run() {
     await cdp.send('Page.navigate', { url: `${baseUrl}/?mode=global` });
     await delay(350);
     const topbarTxt = await cdp.evalJson('return document.querySelector(".topbar")?.textContent || "";');
-    assert.match(topbarTxt, /全屏浏览/);
+    assert.match(topbarTxt, /全屏复盘/);
 
     assert.deepEqual(cdp.errors, [], `Zero console/page errors expected, got: ${cdp.errors.join('; ')}`);
-    console.log('BROWSER_UI_CHECK_OK (BROWSER_LAUNCHES=1, v1.1 full UI + dark contrast + drafts + anchors + due-queue + A4 PDF print, 0 errors)');
+    console.log('BROWSER_UI_CHECK_OK (BROWSER_LAUNCHES=1, v2.0 full UI + step-prose + overlay-drawer + multi-quote + native-viewBox-mindmap + node-card + browse-bank + dark contrast + A4 PDF print, 0 errors)');
   } finally {
     cdp.close();
     chrome.kill();

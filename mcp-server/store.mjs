@@ -213,19 +213,65 @@ export function subjectDir(home, slug) {
   return assertInside(home, path.join(home, clean));
 }
 
-function normalizePathSegments(rawPath, fallbackModule) {
+function parsePathSegments(rawPath) {
   if (Array.isArray(rawPath)) {
-    const clean = rawPath.map((x) => String(x || '').trim()).filter(Boolean);
-    if (clean.length) return clean;
-  } else if (typeof rawPath === 'string' && rawPath.trim()) {
-    const clean = rawPath
+    return rawPath.map((x) => String(x || '').trim()).filter(Boolean);
+  }
+  if (typeof rawPath === 'string') {
+    return rawPath
       .split(/\s*(?:\/|>|›)\s*/)
       .map((x) => x.trim())
       .filter(Boolean);
-    if (clean.length) return clean;
   }
+  return [];
+}
+
+export function normalizePathSegments(rawPath, fallbackModule) {
+  const segs = parsePathSegments(rawPath);
+  if (segs.length) return segs;
   const mod = String(fallbackModule || '核心模块').trim();
   return [mod || '核心模块'];
+}
+
+export const LEGACY_MODULE_PREFIX = /^模块[一二三四五六七八九十百\d]+[：:、\s-]+/;
+
+export function getOutlineTopBranches(outline) {
+  const tops = new Set();
+  for (const entry of Array.isArray(outline) ? outline : []) {
+    const top = typeof entry === 'string' ? entry.trim() : parsePathSegments(entry)[0];
+    if (top) tops.add(top);
+  }
+  return [...tops];
+}
+
+export function reconcilePathToOutline(rawPath, fallbackModule, outline) {
+  let segs = parsePathSegments(rawPath);
+  if (!segs.length) {
+    segs = Array.isArray(fallbackModule)
+      ? normalizePathSegments(fallbackModule)
+      : normalizePathSegments(null, fallbackModule);
+  }
+  const cleaned = segs[0].replace(LEGACY_MODULE_PREFIX, '').trim() || '核心模块';
+  const core = cleaned.replace(/[（(][^）)]*[）)]\s*$/g, '').trim();
+  const topOutlines = getOutlineTopBranches(outline);
+
+  if (topOutlines.includes(cleaned)) {
+    segs[0] = cleaned;
+  } else if (topOutlines.includes(core)) {
+    segs[0] = core;
+  } else {
+    let longestPrefix = 1;
+    let matched = '';
+    for (const top of topOutlines) {
+      const prefixLength = Math.min(core.length, top.length);
+      if (prefixLength < 2 || prefixLength < longestPrefix) continue;
+      if (!core.startsWith(top) && !top.startsWith(core)) continue;
+      matched = prefixLength === longestPrefix ? '' : top;
+      longestPrefix = prefixLength;
+    }
+    segs[0] = matched || cleaned;
+  }
+  return segs;
 }
 
 function normalizeState(state, slug) {
@@ -519,6 +565,13 @@ export function upsertTopic(home, slug, input, today) {
   const nextReviewAt = level === 0 ? d : addDaysIso(d, interval);
 
   let existing = state.topics.find((t) => t.topic === topicName);
+  const requestedPath = parsePathSegments(input.path);
+  const requestedModule = String(input.module || '').trim();
+  const previousPath = existing?.path || [];
+  const rawPath = requestedPath.length
+    ? requestedPath
+    : requestedModule ? [requestedModule, ...previousPath.slice(1)] : previousPath;
+  const pathArr = reconcilePathToOutline(rawPath, requestedModule || existing?.module, state.outline);
   const evidenceEntry = input.evidence
     ? {
         date: d,
@@ -529,13 +582,8 @@ export function upsertTopic(home, slug, input, today) {
     : null;
 
   if (existing) {
-    if (Array.isArray(input.path) && input.path.length) {
-      existing.path = normalizePathSegments(input.path, input.module || existing.module);
-      existing.module = existing.path[0];
-    } else if (input.module) {
-      existing.module = String(input.module);
-      if (!existing.path || existing.path.length <= 1) existing.path = [existing.module];
-    }
+    existing.path = pathArr;
+    existing.module = pathArr[0];
     existing.level = level;
     if (level > 0) {
       existing.reviewCount = Number(existing.reviewCount || 0) + 1;
@@ -560,7 +608,6 @@ export function upsertTopic(home, slug, input, today) {
       summary: `Topic updated: [${existing.module}] ${topicName} -> ${level}/5 (next ${nextReviewAt})`,
     });
   } else {
-    const pathArr = normalizePathSegments(input.path, input.module || '核心模块');
     existing = {
       module: pathArr[0],
       path: pathArr,
@@ -665,8 +712,10 @@ export function saveDetailNote(home, slug, input, today) {
     existing.noteFile = relPath;
     if (input.source && !existing.source) existing.source = String(input.source);
   } else {
+    const pathArr = reconcilePathToOutline(null, input.module, state.outline);
     state.topics.push({
-      module: String(input.module || '核心模块'),
+      module: pathArr[0],
+      path: pathArr,
       topic: topicName,
       level: 2,
       reviewCount: 1,

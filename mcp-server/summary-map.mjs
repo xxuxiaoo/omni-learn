@@ -1,12 +1,9 @@
 /**
- * Multi-level XMind-style hierarchical mindmap & knowledge tree builder (v1.3).
- * Supports arbitrary depth (Level 1 -> 2 -> 3 -> 4/5/6/7...), optional unstarted
- * skeleton branches (state.outline), zero text walls, and crisp single-line pills
- * with mastery color dots and branch rollups.
+ * Hierarchical SVG mindmap with outline branches, mastery badges, and navigation indexes.
  */
 
 import { escapeHtml } from './sanitize.mjs';
-import { LEVEL_LABELS, todayIso } from './store.mjs';
+import { todayIso } from './store.mjs';
 
 const BRANCH_PALETTE = [
   'var(--ol-accent, #2563eb)',
@@ -17,27 +14,64 @@ const BRANCH_PALETTE = [
   '#db2777',
 ];
 
-function charUnits(ch) {
-  return /[\u2e80-\uffff]/.test(ch) ? 2 : 1;
+const WORD_SEGMENTER = new Intl.Segmenter('zh', { granularity: 'word' });
+const GRAPHEME_SEGMENTER = new Intl.Segmenter('zh', { granularity: 'grapheme' });
+
+function glyphUnits(glyph) {
+  if (glyph.codePointAt(0) >= 0x2e80 || /[MWmw@%&]/.test(glyph)) return 2;
+  return /[A-Z]/.test(glyph) ? 1.6 : 1;
 }
 
 function measureUnits(str) {
-  let u = 0;
-  for (const ch of String(str || '')) u += charUnits(ch);
-  return u;
+  let units = 0;
+  for (const { segment } of GRAPHEME_SEGMENTER.segment(str)) units += glyphUnits(segment);
+  return units;
 }
 
-function truncate(text, maxUnits) {
-  const s = String(text ?? '').replace(/\s+/g, ' ').trim();
+function fittingEnd(label, maxUnits) {
   let units = 0;
-  let out = '';
-  for (const ch of s) {
-    const w = charUnits(ch);
-    if (units + w > maxUnits - 1) return `${out.trimEnd()}…`;
-    out += ch;
-    units += w;
+  for (const { index, segment } of GRAPHEME_SEGMENTER.segment(label)) {
+    units += glyphUnits(segment);
+    if (units > maxUnits) return index;
   }
-  return out;
+  return label.length;
+}
+
+function wrapLabel(text, maxUnits) {
+  const label = String(text ?? '').replace(/\s+/g, ' ').trim();
+  const units = measureUnits(label);
+  if (units <= Math.min(22, maxUnits)) return [label];
+
+  const fullEnd = fittingEnd(label, maxUnits);
+  const fitsTwoLines = measureUnits(label.slice(fullEnd).trimStart()) <= maxUnits;
+  const preferredEnd = fitsTwoLines ? fittingEnd(label, Math.min(maxUnits, Math.ceil(units / 2) + 2)) : fullEnd;
+  let split = 0;
+  for (const { index } of WORD_SEGMENTER.segment(label)) {
+    if (index > fullEnd) break;
+    if (index < preferredEnd / 2) continue;
+    const firstLine = label.slice(0, index).trimEnd();
+    const secondLine = label.slice(index).trimStart();
+    if (/[（(《〈【「『]$/.test(firstLine) || /^[）)》〉】」』、，。！？；：,.!?;:]/.test(secondLine)) continue;
+    if (fitsTwoLines && measureUnits(secondLine) > maxUnits) continue;
+    if (!fitsTwoLines && measureUnits(label.slice(index, fullEnd).trim()) > 2) continue;
+    if (!split || Math.abs(index - preferredEnd) < Math.abs(split - preferredEnd)) split = index;
+    if (index >= preferredEnd) break;
+  }
+  if (!split) {
+    split = preferredEnd;
+    if (measureUnits(label.slice(split).trimStart()) > maxUnits) split = fullEnd;
+  }
+
+  const remainder = label.slice(split).trimStart();
+  const second = measureUnits(remainder) <= maxUnits
+    ? remainder
+    : `${remainder.slice(0, fittingEnd(remainder, maxUnits - glyphUnits('…'))).trimEnd()}…`;
+  return [label.slice(0, split).trimEnd(), second];
+}
+
+function masteryLevel(value) {
+  const level = Number(value);
+  return Number.isFinite(level) ? Math.max(0, Math.min(5, level)) : 0;
 }
 
 function levelColorVar(level) {
@@ -131,12 +165,13 @@ export function buildHierarchyTree(state, { scope = 'all', today } = {}) {
     const segs = cleanPathArray(t);
     let cur = root;
     const acc = [];
-    for (const seg of segs) {
+    for (const [index, seg] of segs.entries()) {
       // Avoid duplicating if the last path segment already equals topic name
-      if (seg === t.topic && acc.length > 0) break;
+      if (seg === t.topic && index === segs.length - 1 && acc.length > 0) break;
       acc.push(seg);
       cur = ensureBranch(cur, seg, acc.join('/'));
     }
+    const level = masteryLevel(t.level);
     const topicNode = {
       id: `tp_${acc.join('/')}/${t.topic}`,
       kind: 'topic',
@@ -146,8 +181,8 @@ export function buildHierarchyTree(state, { scope = 'all', today } = {}) {
       childMap: new Map(),
       topic: t,
       totalTopics: 1,
-      masteredCount: t.level >= 3 ? 1 : 0,
-      levelSum: t.level,
+      masteredCount: level >= 3 ? 1 : 0,
+      levelSum: level,
     };
     cur.children.push(topicNode);
   }
@@ -185,52 +220,69 @@ export function buildSummaryMapSvg(state, { scope = 'all', today, collapsedIds =
 
   const openMistakes = (state?.mistakes || []).filter((m) => !m.isDemo && m.status === 'open');
   const avg = totalTopics
-    ? ((state.topics || []).reduce((a, b) => a + Number(b.level || 0), 0) / totalTopics).toFixed(1)
+    ? (state.topics.reduce((sum, topic) => sum + masteryLevel(topic.level), 0) / totalTopics).toFixed(1)
     : '0.0';
 
-  // Compute node display text & box sizes per depth
+  const branchIds = new Map();
+  const ancestorsByTopic = new Map();
+  const searchableTopics = [];
+
+  function indexTree(node, path, ancestors) {
+    if (node.kind === 'topic') {
+      const { topic } = node.topic;
+      ancestorsByTopic.set(topic, ancestors);
+      searchableTopics.push({ topic, path, level: node.levelSum });
+      return;
+    }
+    if (node.kind === 'branch') {
+      if (!branchIds.has(node.depth)) branchIds.set(node.depth, []);
+      branchIds.get(node.depth).push(node.id);
+      path = [...path, node.label];
+      ancestors = [...ancestors, node.id];
+    }
+    for (const child of node.children) indexTree(child, path, ancestors);
+  }
+  indexTree(root, [], []);
+
   const depthMaxWidth = new Map();
   const visibleChildren = (node) => (collapsed.has(node.id) ? [] : node.children);
+  const rowGap = (node) => node.kind === 'root' ? 29 : 11;
 
-  function measurePass(node, branchIdx) {
-    node.branchColor =
-      node.depth === 0
-        ? 'var(--ol-accent, #2563eb)'
-        : node.depth === 1
-          ? BRANCH_PALETTE[branchIdx % BRANCH_PALETTE.length]
-          : node.parentColor || BRANCH_PALETTE[0];
+  const nodeSizes = {
+    root: { minW: 148, maxW: 260, h: 46, wrappedH: 52, labelX: 14, fontSize: 14 },
+    branch: { minW: 124, maxW: 250, h: 36, wrappedH: 50, labelX: 13, fontSize: 12.5 },
+    topic: { minW: 140, maxW: 320, h: 32, wrappedH: 46, labelX: 60, fontSize: 12 },
+  };
 
-    const maxUnits = node.kind === 'root' ? 24 : node.kind === 'branch' ? 22 : 28;
-    node.shortLabel = truncate(node.label, maxUnits);
+  function measurePass(node, color) {
+    node.branchColor = color;
+    const metrics = nodeSizes[node.kind];
+    const isTopic = node.kind === 'topic';
+    const isBranch = node.kind === 'branch';
+    node.badgeText = isTopic
+      ? `${node.levelSum}/5`
+      : isBranch
+        ? node.totalTopics > 0 ? `${node.masteredCount}/${node.totalTopics}` : '待开启'
+        : `${avg}/5`;
+    node.badgeInset = isBranch && node.children.length ? 22 : 12;
+    const rightSpace = isTopic ? 12 : node.badgeInset + 10 + Math.ceil(measureUnits(node.badgeText) * 6.25);
+    const labelUnitPx = metrics.fontSize / 2 + 0.5;
+    const maxUnits = Math.floor((metrics.maxW - metrics.labelX - rightSpace) / labelUnitPx);
+    node.lines = wrapLabel(node.label, maxUnits);
+    const labelPx = Math.ceil(Math.max(...node.lines.map(measureUnits)) * labelUnitPx);
+    node.w = Math.max(metrics.minW, metrics.labelX + labelPx + rightSpace);
+    node.h = node.lines.length === 2 ? metrics.wrappedH : metrics.h;
+    depthMaxWidth.set(node.depth, Math.max(depthMaxWidth.get(node.depth) || 0, node.w));
 
-    let badgeText = '';
-    if (node.kind === 'root') {
-      badgeText = `${avg}/5`;
-    } else if (node.kind === 'branch') {
-      badgeText = node.totalTopics > 0 ? `${node.masteredCount}/${node.totalTopics}` : '待开启';
-    } else if (node.topic) {
-      badgeText = `${node.topic.level}/5`;
+    const children = visibleChildren(node);
+    node.childrenHeight = Math.max(0, children.length - 1) * rowGap(node);
+    for (const [index, child] of children.entries()) {
+      measurePass(child, node.kind === 'root' ? BRANCH_PALETTE[index % BRANCH_PALETTE.length] : color);
+      node.childrenHeight += child.subtreeHeight;
     }
-    node.badgeText = badgeText;
-
-    const labelPx = Math.ceil(measureUnits(node.shortLabel) * 6.8);
-    const badgePx = Math.ceil(measureUnits(badgeText) * 6.0) + 18;
-    const padX = node.kind === 'root' ? 36 : node.kind === 'branch' ? 36 : 34;
-    const minW = node.kind === 'root' ? 148 : node.kind === 'branch' ? 124 : 140;
-    const maxW = node.kind === 'root' ? 236 : node.kind === 'branch' ? 220 : 280;
-    node.w = Math.max(minW, Math.min(maxW, labelPx + badgePx + padX));
-    node.h = node.kind === 'root' ? 46 : node.kind === 'branch' ? 36 : 32;
-
-    const prevMax = depthMaxWidth.get(node.depth) || 0;
-    if (node.w > prevMax) depthMaxWidth.set(node.depth, node.w);
-
-    const kids = visibleChildren(node);
-    kids.forEach((c, idx) => {
-      c.parentColor = node.depth === 0 ? BRANCH_PALETTE[idx % BRANCH_PALETTE.length] : node.branchColor;
-      measurePass(c, node.depth === 0 ? idx : branchIdx);
-    });
+    node.subtreeHeight = Math.max(node.h, node.childrenHeight);
   }
-  measurePass(root, 0);
+  measurePass(root, BRANCH_PALETTE[0]);
 
   // Compute column X offsets
   const gapX = 48;
@@ -242,62 +294,28 @@ export function buildSummaryMapSvg(state, { scope = 'all', today, collapsedIds =
     depthX.set(dep, curX);
     curX += (depthMaxWidth.get(dep) || 140) + gapX;
   }
-  const totalW = Math.max(820, curX - gapX + 36);
+  const totalW = curX - gapX + startX;
 
-  // Recursive tidy vertical layout
-  const gapY = 11;
-  const branchGapY = 18;
-  const topHeaderH = 74;
-  let cursorY = topHeaderH;
-
-  function layoutY(node) {
-    node.x = depthX.get(node.depth) || startX;
-    const kids = visibleChildren(node);
-    if (!kids.length) {
-      node.y = cursorY;
-      node.cy = node.y + node.h / 2;
-      cursorY += node.h + gapY;
-      return;
-    }
-    kids.forEach((c, i) => {
-      layoutY(c);
-      if (node.depth === 0 && i < kids.length - 1) cursorY += branchGapY;
-    });
-    const firstCy = kids[0].cy;
-    const lastCy = kids[kids.length - 1].cy;
-    node.cy = (firstCy + lastCy) / 2;
+  const paddingY = 24;
+  function layoutY(node, top) {
+    node.x = depthX.get(node.depth);
+    node.cy = top + node.subtreeHeight / 2;
     node.y = node.cy - node.h / 2;
+    let childTop = node.cy - node.childrenHeight / 2;
+    for (const child of visibleChildren(node)) {
+      layoutY(child, childTop);
+      childTop += child.subtreeHeight + rowGap(node);
+    }
   }
-  layoutY(root);
+  layoutY(root, paddingY);
 
-  const totalH = Math.max(360, Math.ceil(cursorY + 34));
+  const totalH = root.subtreeHeight + 2 * paddingY;
   const parts = [];
   parts.push(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${totalW} ${totalH}" width="${totalW}" height="${totalH}" role="img" aria-label="${escapeHtml(root.label)}多级思维导图">`
   );
+  parts.push(`<desc>${escapeHtml(date)} · 共 ${shownTopics} / ${totalTopics} 个知识点 · 平均熟练度 ${avg}/5</desc>`);
   parts.push(`<rect x="0" y="0" width="${totalW}" height="${totalH}" rx="14" fill="var(--ol-bg, #ffffff)"/>`);
-
-  // Clean header + legend
-  parts.push(
-    `<text x="28" y="32" font-size="16" font-weight="750" fill="var(--ol-text, #111827)">${escapeHtml(truncate(root.label, 38))} · ${effectiveScope === 'today' ? '今日学习分支' : '学科多级知识导图'}</text>`
-  );
-  parts.push(
-    `<text x="28" y="52" font-size="12" fill="var(--ol-muted, #6b7280)">${escapeHtml(date)} · 共 ${shownTopics} / ${totalTopics} 个知识点 · 平均熟练度 ${avg}/5</text>`
-  );
-
-  const legend = [
-    { label: '待开启', color: 'var(--ol-border, #cbd5e1)' },
-    { label: '还没学 0', color: 'var(--ol-danger, #dc2626)' },
-    { label: '刚接触 1-2', color: 'var(--ol-warning, #d97706)' },
-    { label: '讲得清 3', color: 'var(--ol-info, #2563eb)' },
-    { label: '已扎实 4-5', color: 'var(--ol-success, #16a34a)' },
-  ];
-  let lx = Math.max(410, totalW - 390);
-  for (const lg of legend) {
-    parts.push(`<circle cx="${lx}" cy="28" r="4.5" fill="${lg.color}"/>`);
-    parts.push(`<text x="${lx + 9}" y="32" font-size="11" fill="var(--ol-muted, #6b7280)">${lg.label}</text>`);
-    lx += measureUnits(lg.label) * 6.3 + 22;
-  }
 
   // Draw edges first so nodes sit crisply above lines
   function drawEdges(node) {
@@ -309,7 +327,7 @@ export function buildSummaryMapSvg(state, { scope = 'all', today, collapsedIds =
       const y2 = c.cy;
       const midX = x1 + (x2 - x1) * 0.5;
       const isSkeleton = c.kind === 'branch' && c.totalTopics === 0;
-      const stroke = isSkeleton ? 'var(--ol-border, #cbd5e1)' : c.kind === 'topic' && c.topic ? levelColorVar(c.topic.level) : c.branchColor;
+      const stroke = isSkeleton ? 'var(--ol-border, #cbd5e1)' : c.kind === 'topic' ? levelColorVar(c.levelSum) : c.branchColor;
       const dash = isSkeleton ? ' stroke-dasharray="5 4"' : '';
       const sw = node.depth === 0 ? 2.2 : 1.7;
       parts.push(
@@ -320,7 +338,6 @@ export function buildSummaryMapSvg(state, { scope = 'all', today, collapsedIds =
   }
   drawEdges(root);
 
-  // Draw clean single-line pill nodes
   function drawNodes(node) {
     const isCollapsed = collapsed.has(node.id);
     const hasKids = node.children.length > 0;
@@ -328,21 +345,19 @@ export function buildSummaryMapSvg(state, { scope = 'all', today, collapsedIds =
     const dataAttrs =
       node.kind === 'topic' && node.topic
         ? `class="mm-node mm-topic" data-mm-topic="${escapeHtml(node.topic.topic)}" style="cursor:pointer"`
-        : node.kind === 'branch' && hasKids
-          ? `class="mm-node mm-branch" data-mm-toggle="${escapeHtml(node.id)}" style="cursor:pointer"`
+        : node.kind === 'branch'
+          ? `class="mm-node mm-branch" data-mm-depth="${node.depth}" data-mm-id="${escapeHtml(node.id)}"${hasKids ? ` data-mm-toggle="${escapeHtml(node.id)}" style="cursor:pointer"` : ''}`
           : `class="mm-node"`;
 
     parts.push(`<g ${dataAttrs}>`);
+    parts.push(`<title>${escapeHtml(node.label)}</title>`);
 
     if (node.kind === 'root') {
       parts.push(
-        `<rect x="${node.x}" y="${node.y}" width="${node.w}" height="${node.h}" rx="12" fill="var(--ol-accent-bg, #eff6ff)" stroke="var(--ol-accent, #2563eb)" stroke-width="2.2"/>`
+        `<rect x="${node.x}" y="${node.y}" width="${node.w}" height="${node.h}" rx="12" fill="var(--ol-surface, #f8fafc)" stroke="var(--ol-accent, #2563eb)" stroke-width="2.2"/>`
       );
       parts.push(
-        `<text x="${node.x + 14}" y="${node.cy + 5}" font-size="14" font-weight="800" fill="var(--ol-text, #111827)">${escapeHtml(node.shortLabel)}</text>`
-      );
-      parts.push(
-        `<text x="${node.x + node.w - 12}" y="${node.cy + 4}" text-anchor="end" font-size="11.5" font-weight="700" fill="var(--ol-accent, #2563eb)">${escapeHtml(node.badgeText)}</text>`
+        `<text x="${node.x + node.w - node.badgeInset}" y="${node.cy + 4}" text-anchor="end" font-size="11.5" font-weight="700" fill="var(--ol-text, #111827)">${escapeHtml(node.badgeText)}</text>`
       );
     } else if (node.kind === 'branch') {
       const stroke = isSkeleton ? 'var(--ol-border, #cbd5e1)' : node.branchColor;
@@ -355,31 +370,36 @@ export function buildSummaryMapSvg(state, { scope = 'all', today, collapsedIds =
         parts.push(`<rect x="${node.x}" y="${node.y}" width="5" height="${node.h}" rx="2.5" fill="${stroke}"/>`);
       }
       parts.push(
-        `<text x="${node.x + 13}" y="${node.cy + 4.5}" font-size="12.5" font-weight="700" fill="${isSkeleton ? 'var(--ol-muted, #6b7280)' : 'var(--ol-text, #111827)'}">${escapeHtml(node.shortLabel)}</text>`
-      );
-      parts.push(
-        `<text x="${node.x + node.w - (hasKids ? 22 : 10)}" y="${node.cy + 4}" text-anchor="end" font-size="11" font-weight="600" fill="${isSkeleton ? 'var(--ol-muted, #9ca3af)' : stroke}">${escapeHtml(node.badgeText)}</text>`
+        `<text x="${node.x + node.w - node.badgeInset}" y="${node.cy + 4}" text-anchor="end" font-size="11" font-weight="600" fill="${isSkeleton ? 'var(--ol-muted, #6b7280)' : 'var(--ol-text, #111827)'}">${escapeHtml(node.badgeText)}</text>`
       );
       if (hasKids) {
         parts.push(
           `<circle cx="${node.x + node.w - 10}" cy="${node.cy}" r="7" fill="var(--ol-surface, #f1f5f9)" stroke="${stroke}" stroke-width="1.2"/>`
         );
         parts.push(
-          `<text x="${node.x + node.w - 10}" y="${node.cy + 3.5}" text-anchor="middle" font-size="11" font-weight="700" fill="${stroke}">${isCollapsed ? '+' : '−'}</text>`
+          `<text x="${node.x + node.w - 10}" y="${node.cy + 3.5}" text-anchor="middle" font-size="11" font-weight="700" fill="var(--ol-text, #111827)">${isCollapsed ? '+' : '−'}</text>`
         );
       }
     } else if (node.topic) {
-      const col = levelColorVar(node.topic.level);
+      const col = levelColorVar(node.levelSum);
       parts.push(
         `<rect x="${node.x}" y="${node.y}" width="${node.w}" height="${node.h}" rx="8" fill="var(--ol-surface, #f8fafc)" stroke="${col}" stroke-width="1.4"/>`
       );
       parts.push(`<circle cx="${node.x + 12}" cy="${node.cy}" r="4.5" fill="${col}"/>`);
       parts.push(
-        `<text x="${node.x + 23}" y="${node.cy + 4}" font-size="12" font-weight="600" fill="var(--ol-text, #111827)">${escapeHtml(node.shortLabel)}</text>`
+        `<rect x="${node.x + 21}" y="${node.cy - 9}" width="30" height="18" rx="5" fill="var(--ol-bg, #ffffff)" stroke="var(--ol-border, #cbd5e1)"/>`
       );
       parts.push(
-        `<text x="${node.x + node.w - 10}" y="${node.cy + 4}" text-anchor="end" font-size="11" font-weight="700" fill="${col}">${escapeHtml(node.badgeText)}</text>`
+        `<text x="${node.x + 36}" y="${node.cy + 4}" text-anchor="middle" font-size="11" font-weight="700" fill="var(--ol-text, #111827)">${escapeHtml(node.badgeText)}</text>`
       );
+    }
+
+    const { labelX, fontSize } = nodeSizes[node.kind];
+    const labelFill = isSkeleton ? 'var(--ol-muted, #6b7280)' : 'var(--ol-text, #111827)';
+    const weight = node.kind === 'root' ? 800 : node.kind === 'branch' ? 700 : 600;
+    const labelY = node.cy + fontSize / 3 - (node.lines.length - 1) * 8;
+    for (const [index, line] of node.lines.entries()) {
+      parts.push(`<text x="${node.x + labelX}" y="${labelY + index * 16}" font-size="${fontSize}" font-weight="${weight}" fill="${labelFill}">${escapeHtml(line)}</text>`);
     }
 
     parts.push('</g>');
@@ -398,5 +418,8 @@ export function buildSummaryMapSvg(state, { scope = 'all', today, collapsedIds =
     mistakeCount: openMistakes.length,
     width: totalW,
     height: totalH,
+    branchIdsByDepth: Object.fromEntries(branchIds),
+    topicAncestors: Object.fromEntries(ancestorsByTopic),
+    searchableTopics,
   };
 }

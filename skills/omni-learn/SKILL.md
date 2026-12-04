@@ -53,7 +53,7 @@ description: >-
   - `mode` 三选一：`explain`（用 1–2 句话讲清核心机制）、`spot_error`（给出一段带 1 处典型逻辑/流派错误的 `contextText`，让学习者抓虫挑错）、`variant`（改掉 1 个前提条件，判断结果如何变化）；
   - 题干 `prompt` 精简明确，写明“只需 1–2 句话”降低启动阻力；可结合 `get_study_context` 里的 `warmupDue` 偶尔串起 1 个即将遗忘的旧概念做穿插巩固（Interleaving）。
 - **单轮 1 次统一 `open_studio` 原子提交**：
-  - 同时写入页面（或旁白）、`memoryUpdates`（必写清晰的多级学科 `path`，如 `["计算机网络", "传输层协议"]`）、`flashcards`（每讲透 1 个知识点自动沉淀 1–2 张标准「正面：具体提问 / 背面：2–3 句平实精炼答法」复习闪卡）、`detailNote` 与真实 `mistakes`；
+  - 同时写入页面（或旁白）、`memoryUpdates`（必写清晰的多级学科 `path`，如 `["政治经济学", "商品与价值"]`）、`flashcards`（每讲透 1 个知识点自动沉淀 1–2 张标准「正面：具体提问 / 背面：2–3 句平实精炼答法」复习闪卡）、`detailNote` 与真实 `mistakes`；
   - **错题红线（绝不造假错题）**：仅当学习者在微输出通关、复述、测验或答辩中**真正答错、漏掉关键机制或混淆流派**时才写入 `mistakes`（必写 `question`、`gap`、`fix`）；严禁把“AI 讲太快”或“用户未学过”记为错题；
   - **旁白 `question` 红线**：`marginNote.question` **只允许原样填写学习者在划词气泡里自己输入的追问**；如果学习者没有输入追问、直接点击旁白速解，**`question` 字段必须留空（`""`），严禁 AI 自己编造反问塞进去！**
   - **聊天区克制不复读**：画面与推导全交右侧 **Omni-Learn** 工作台，聊天区只写 **2–3 句极简平实引导**。
@@ -67,6 +67,7 @@ description: >-
 | **`[OMNI-ROADMAP-START slug=... step=... topic=...]`** | 学习者已在学习阶梯中选定起点！立刻从该 `topic` 开始，调用 `open_studio` 发布第一节完整的平实白盒课（`kind: "whiteboard"` + `prereqTerms` + `whitebox` + `svg` + `microCheck`）。 |
 | **`[OMNI-CHECK slug=... pageId=... topic=... answer=...]`** | **批改 30 秒微输出通关答卷！** 认真判断学习者是否抓住真实机制：① **过关**：调 `open_studio` 原子提交——传 `memoryUpdates` 将该知识点升为 `3/5`（或扛住变式/挑错升 `4/5`），并在同一次调用里直接发布下一台阶的新课（或在聊天区简洁肯定后把本页 `microCheck.status="passed"` 更新并推送下一课）；② **有偏差/漏点**：绝不糊弄放水！诚实指出具体缺哪 1 步，在 `mistakes` 记入真实错题（含 `question`/`gap`/`fix`），用极简 2–3 句话点透并请学习者补答一句过关。 |
 | **`[OMNI-MARGIN slug=... targetPageId=... anchor=...]`** | **旁白速解（原地小卡片）！** 调 `open_studio(slug, marginNote={ targetPageId, anchorText, anchorBlockId, anchorOccurrence, term, question, explanation, prereqs, miniSvg })`。严格 **100–180 字（3–5 句平实大白话讲透，遵守零比喻规范）**；**若指令中未附带用户自定义追问，`question` 必须留空 `""`！** 聊天区 1 句话提示即可。 |
+| **`[OMNI-MARGIN-BATCH slug=... targetPageId=...]`** | **多词打包引用追问！** 用户一次引用了多个不理解的词/段并可能附带一句自己的追问：按引用顺序用平实大白话逐条在 `targetPageId` 上分别挂出独立清晰的旁白小卡片（如有多条可连调或将它们的关系讲清，严禁强行合开大杂烩深挖课！）；若用户附带了具体提问，先直接围绕该提问理清这几个词之间的关系。 |
 | **`[OMNI-EXPAND slug=... parentPageId=... term=...]`** | **追根深挖（独立白盒课）！** 调 `open_studio(slug, page={ kind: "whiteboard", parentPageId, stack: [...原栈, 新层], prereqTerms, whitebox, contrastTable, svg, steps, microCheck })` 专门开一节完整的平实说明书深挖页（绝不简单照抄旁白）。 |
 | **`[OMNI-READ-INPUT slug=...]`** | 学习者从工作台发来外部文章/原著/本地路径精读请求：若为本地文件路径先调 `load_source_doc`，随后调 `open_studio(slug, page={ kind: "reading", readingMeta, readingBlocks, prereqTerms, microCheck })` 推入右侧精读区供划词拆解。 |
 | **`[OMNI-RETELL slug=... pageId=...]`** | **复述双图纠偏**：按 [svg-whiteboard-spec.md](./references/svg-whiteboard-spec.md) 发布 `kind: "retell_diff"` 并排画出左错右修正图，真实答错才记入 `mistakes`。 |

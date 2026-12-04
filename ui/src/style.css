@@ -66,7 +66,7 @@ html, body {
   display: flex;
   flex-direction: column;
   height: 100vh;
-  min-height: 520px;
+  min-height: 0;
   background: var(--ol-bg);
   overflow: hidden;
 }
@@ -177,22 +177,50 @@ html, body {
   overflow: hidden;
 }
 
+.tree-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 38;
+  background: rgba(15, 23, 42, 0.24);
+  transition: opacity 0.16s ease;
+}
+.tree-backdrop.hidden {
+  display: none;
+}
+
 .tree-drawer {
-  width: 248px;
-  flex-shrink: 0;
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: min(304px, 86vw);
   border-right: 1px solid var(--ol-border);
-  background: var(--ol-surface);
+  background: var(--ol-bg);
+  box-shadow: var(--ol-shadow);
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  transition: width 0.2s ease, opacity 0.15s ease;
-  z-index: 15;
+  transition: transform 0.18s ease, opacity 0.16s ease;
+  transform: translateX(0);
+  opacity: 1;
+  z-index: 42;
 }
 .tree-drawer.collapsed {
-  width: 0;
-  border-right: none;
+  transform: translateX(-104%);
   opacity: 0;
   pointer-events: none;
+}
+.tree-search-wrap {
+  padding: 8px 10px 4px;
+  border-bottom: 1px solid var(--ol-border-subtle);
+}
+.tree-drawer-foot {
+  padding: 8px 10px;
+  border-top: 1px solid var(--ol-border-subtle);
+  background: var(--ol-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 .drawer-head {
   padding: 10px 12px;
@@ -1253,15 +1281,13 @@ details.whitebox-box summary {
 }
 .mm-leaf-card {
   position: absolute;
-  right: 14px;
-  bottom: 14px;
-  z-index: 12;
-  width: min(310px, calc(100% - 28px));
+  z-index: 15;
+  width: min(308px, calc(100% - 24px));
   background: var(--ol-bg);
   border: 1px solid var(--ol-border);
   border-top: 3px solid var(--ol-accent);
   border-radius: 12px;
-  padding: 12px 13px;
+  padding: 11px 13px;
   box-shadow: var(--ol-shadow);
   display: flex;
   flex-direction: column;
@@ -1269,6 +1295,234 @@ details.whitebox-box summary {
   user-select: text;
 }
 .mm-leaf-card.hidden { display: none; }
+.mm-search-input {
+  height: 30px;
+  width: 150px;
+  padding: 0 9px;
+  border: 1px solid var(--ol-border);
+  border-radius: 8px;
+  background: var(--ol-bg);
+  color: var(--ol-text);
+  font-size: 12px;
+}
+.mm-search-input:focus {
+  outline: none;
+  border-color: var(--ol-accent);
+}
+@keyframes mmNodePulse {
+  0%, 100% { filter: drop-shadow(0 0 0 rgba(37, 99, 235, 0)); }
+  50% { filter: drop-shadow(0 0 8px rgba(37, 99, 235, 0.85)); }
+}
+.mm-node-highlight rect {
+  stroke: var(--ol-accent) !important;
+  stroke-width: 3 !important;
+  animation: mmNodePulse 0.9s ease 2;
+}
+
+/* ---------- v2.0 Spacious Step-by-Step Prose & Complete Markdown ---------- */
+.step-prose-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.step-prose-card {
+  background: var(--ol-surface);
+  border: 1px solid var(--ol-border-subtle);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+}
+.step-prose-badge {
+  flex-shrink: 0;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--ol-accent-bg);
+  color: var(--ol-accent);
+  font-size: 12px;
+  font-weight: 750;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 2px;
+}
+.step-prose-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.step-prose-body p,
+.manual-para {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.84;
+  color: var(--ol-text);
+}
+.manual-para + .manual-para {
+  margin-top: 10px;
+}
+.premise-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 14px;
+  line-height: 1.78;
+}
+
+.ol-md {
+  font-size: 13.5px;
+  line-height: 1.78;
+  color: var(--ol-text);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ol-md h1, .ol-md h2, .ol-md h3 {
+  margin: 6px 0 2px;
+  font-weight: 750;
+  color: var(--ol-text);
+}
+.ol-md h1 { font-size: 17px; }
+.ol-md h2 { font-size: 15px; border-bottom: 1px solid var(--ol-border-subtle); padding-bottom: 4px; }
+.ol-md h3 { font-size: 14px; color: var(--ol-accent); }
+.ol-md p { margin: 0; }
+.ol-md ul, .ol-md ol { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
+.ol-md blockquote {
+  margin: 2px 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--ol-accent);
+  background: var(--ol-surface);
+  border-radius: 0 8px 8px 0;
+  color: var(--ol-muted);
+}
+
+/* ---------- v2.0 Multi-Quote Floating Composer Dock ---------- */
+.quote-dock {
+  position: sticky;
+  bottom: 8px;
+  z-index: 35;
+  margin-top: 8px;
+  background: var(--ol-bg);
+  border: 1.5px solid var(--ol-accent);
+  border-radius: 14px;
+  padding: 10px 12px;
+  box-shadow: var(--ol-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.quote-dock.hidden { display: none; }
+.quote-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.quote-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 240px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--ol-accent-bg);
+  border: 1px solid var(--ol-accent);
+  color: var(--ol-text);
+  font-size: 12px;
+}
+.quote-chip-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quote-chip-del {
+  border: none;
+  background: transparent;
+  color: var(--ol-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+}
+.quote-chip-del:hover { color: var(--ol-danger); }
+.quote-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.quote-input-row input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--ol-border);
+  border-radius: 8px;
+  background: var(--ol-surface);
+  color: var(--ol-text);
+  font-size: 13px;
+}
+.quote-input-row input:focus {
+  outline: none;
+  border-color: var(--ol-accent);
+  background: var(--ol-bg);
+}
+
+/* ---------- v2.0 Flashcard Bank (Browse vs Practice Separation) ---------- */
+.card-bank-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.card-bank-item {
+  background: var(--ol-bg);
+  border: 1px solid var(--ol-border);
+  border-radius: 12px;
+  padding: 11px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.card-bank-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.card-status-pill {
+  font-size: 11px;
+  font-weight: 650;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.card-status-pill.done {
+  background: var(--ol-success-bg);
+  color: var(--ol-success);
+}
+.card-status-pill.due {
+  background: var(--ol-warning-bg);
+  color: var(--ol-warning);
+}
+.card-status-pill.scheduled {
+  background: var(--ol-surface-2);
+  color: var(--ol-muted);
+}
+.card-bank-answer {
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--ol-surface);
+  border: 1px solid var(--ol-border-subtle);
+  font-size: 13.5px;
+  line-height: 1.72;
+  white-space: pre-wrap;
+}
 
 /* ---------- v1.5 Pre-training Bar, Manual-Style Prose, Contrast Table, Roadmap, Micro-Check, Warmup ---------- */
 .prereq-strip {
