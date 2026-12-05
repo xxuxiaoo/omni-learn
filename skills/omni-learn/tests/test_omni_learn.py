@@ -178,309 +178,67 @@ class ExtractDocTests(unittest.TestCase):
 
 
 class ReviewTrackerTests(unittest.TestCase):
-    def test_full_study_lifecycle_and_html_xss_escape(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            env = {"OMNI_LEARN_HOME": td}
+    def test_lists_v1_v2_and_v3_with_bom_without_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            fixtures = {
+                "first": {"slug": "first", "topics": [{"topic": "Legacy", "level": 0}]},
+                "second": {"slug": "second", "schemaVersion": 2, "topics": [{"topic": "Second", "level": 2}]},
+                "third": {"slug": "third", "schemaVersion": 3, "revision": 19,
+                          "concepts": {"c1": {"id": "c1", "name": "实测概念"}},
+                          "learningRecords": {"c1": {"mastery": {"level": 3, "verifiedLevel": 2},
+                                                    "memory": {"nextCheckAt": "2026-01-01"}}},
+                          "mistakes": [{"id": "demo", "isDemo": True}, {"id": "open"},
+                                       {"id": "closed", "status": "resolved"}]},
+            }
+            for slug, data in fixtures.items():
+                (home / slug).mkdir()
+                (home / slug / "state.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8-sig")
+            (home / "third" / "profile.md").write_text("profile", encoding="utf-8")
+            before = {p.relative_to(home): p.read_bytes() for p in home.rglob("*") if p.is_file()}
+            listing = run_cli(TRACKER_SCRIPT, ["--home", str(home), "list", "--json"])
+            self.assertEqual(listing.returncode, 0, listing.stderr)
+            self.assertEqual([s["schemaVersion"] for s in json.loads(listing.stdout)["subjects"]], [1, 2, 3])
+            status = run_cli(TRACKER_SCRIPT, ["--home", str(home), "status", "third", "--today", "2026-01-02", "--json"])
+            self.assertEqual(status.returncode, 0, status.stderr)
+            data = json.loads(status.stdout)
+            self.assertEqual(data["revision"], 19)
+            self.assertEqual(data["dueTopics"][0]["conceptId"], "c1")
+            self.assertEqual(data["dueTopics"][0]["verifiedLevel"], 2)
+            self.assertEqual([item["id"] for item in data["openMistakes"]], ["open"])
+            self.assertTrue(data["hasProfile"])
+            self.assertEqual(before, {p.relative_to(home): p.read_bytes() for p in home.rglob("*") if p.is_file()})
 
-            # 1. Init
-            r_init = run_cli(
-                TRACKER_SCRIPT,
-                [
-                    "init",
-                    "algo-foundations",
-                    "--title",
-                    "Algorithms & Data Structures",
-                    "--mode",
-                    "tech",
-                    "--goal",
-                    "Master graph & dynamic programming",
-                    "--deadline",
-                    "2026-12-31",
-                    "--today",
-                    "2026-12-01",
-                    "--json",
-                ],
-                env=env,
-            )
-            self.assertEqual(r_init.returncode, 0, r_init.stderr)
-            sdir = Path(td) / "algo-foundations"
-            for fname in ("state.json", "00-map.md", "01-plan.md", "02-mistakes.md"):
-                self.assertTrue((sdir / fname).is_file(), f"missing {fname}")
+    def test_write_commands_are_disabled_before_touching_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            (home / "subject").mkdir()
+            state = home / "subject" / "state.json"
+            state.write_bytes(b'{"schemaVersion":3,"revision":7}')
+            for command in ["init", "upsert-topic", "add-mistake", "resolve-mistake", "save-note", "export-html"]:
+                with self.subTest(command=command):
+                    result = run_cli(TRACKER_SCRIPT, ["--home", str(home), command, "subject", "--force"])
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("read-only", result.stderr)
+                    self.assertIn("MCP", result.stderr)
+            self.assertEqual(state.read_bytes(), b'{"schemaVersion":3,"revision":7}')
+            self.assertEqual(sorted(path.name for path in home.rglob("*")), ["state.json", "subject"])
 
-            # 2. Upsert topics & verify spaced repetition intervals
-            r_t1 = run_cli(
-                TRACKER_SCRIPT,
-                [
-                    "upsert-topic",
-                    "algo-foundations",
-                    "--module",
-                    "Graph",
-                    "--topic",
-                    "Dijkstra Shortest Path",
-                    "--level",
-                    "3",
-                    "--notes",
-                    "Requires non-negative edge weights",
-                    "--today",
-                    "2026-12-01",
-                    "--json",
-                ],
-                env=env,
-            )
-            self.assertEqual(r_t1.returncode, 0, r_t1.stderr)
-            t1_data = json.loads(r_t1.stdout)["topic"]
-            self.assertEqual(t1_data["nextReviewAt"], "2026-12-04")  # +3 days for level 3
-
-            # Level 5 first time -> +14 days; second time at level 5 -> +30 days
-            r_t2a = run_cli(
-                TRACKER_SCRIPT,
-                [
-                    "upsert-topic",
-                    "algo-foundations",
-                    "--module",
-                    "Graph",
-                    "--topic",
-                    "BFS Traversal",
-                    "--level",
-                    "5",
-                    "--today",
-                    "2026-12-01",
-                    "--json",
-                ],
-                env=env,
-            )
-            self.assertEqual(json.loads(r_t2a.stdout)["topic"]["nextReviewAt"], "2026-12-15")
-            r_t2b = run_cli(
-                TRACKER_SCRIPT,
-                [
-                    "upsert-topic",
-                    "algo-foundations",
-                    "--module",
-                    "Graph",
-                    "--topic",
-                    "BFS Traversal",
-                    "--level",
-                    "5",
-                    "--today",
-                    "2026-12-15",
-                    "--json",
-                ],
-                env=env,
-            )
-            self.assertEqual(json.loads(r_t2b.stdout)["topic"]["nextReviewAt"], "2027-01-14")
-
-            # 3. Add mistake with HTML special characters to test escaping
-            r_m1 = run_cli(
-                TRACKER_SCRIPT,
-                [
-                    "add-mistake",
-                    "algo-foundations",
-                    "--topic",
-                    "Dijkstra <script>alert(1)</script>",
-                    "--kind",
-                    "boundary",
-                    "--gap",
-                    "Forgot negative weight edges break greedy invariant",
-                    "--fix",
-                    "Use Bellman-Ford when weights < 0",
-                    "--today",
-                    "2026-12-01",
-                    "--json",
-                ],
-                env=env,
-            )
-            self.assertEqual(r_m1.returncode, 0, r_m1.stderr)
-            m1_id = json.loads(r_m1.stdout)["id"]
-            self.assertEqual(m1_id, "M001")
-
-            # 4. Due check on 2026-12-04 -> Dijkstra is due + M001 open
-            r_due = run_cli(TRACKER_SCRIPT, ["due", "--today", "2026-12-04", "--json"], env=env)
-            self.assertEqual(r_due.returncode, 0, r_due.stderr)
-            due_data = json.loads(r_due.stdout)
-            due_names = [t["topic"] for t in due_data["dueTopics"]]
-            self.assertIn("Dijkstra Shortest Path", due_names)
-            self.assertNotIn("BFS Traversal", due_names)
-            self.assertEqual(len(due_data["openMistakes"]), 1)
-
-            # 5. Export HTML & assert XSS safety
-            r_html = run_cli(
-                TRACKER_SCRIPT,
-                ["export-html", "algo-foundations", "--today", "2026-12-04", "--json"],
-                env=env,
-            )
-            self.assertEqual(r_html.returncode, 0, r_html.stderr)
-            html_path = Path(json.loads(r_html.stdout)["output"])
-            html_text = html_path.read_text(encoding="utf-8")
-            self.assertNotIn("<script>alert(1)</script>", html_text)
-            self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_text)
-            self.assertIn("Dijkstra Shortest Path", html_text)
-
-            # 6. Resolve mistake & verify status + list
-            r_res = run_cli(
-                TRACKER_SCRIPT,
-                ["resolve-mistake", "algo-foundations", "M001", "--note", "Explained clearly", "--today", "2026-12-04"],
-                env=env,
-            )
-            self.assertEqual(r_res.returncode, 0, r_res.stderr)
-
-            r_status = run_cli(
-                TRACKER_SCRIPT,
-                ["status", "algo-foundations", "--today", "2026-12-04", "--json"],
-                env=env,
-            )
-            self.assertEqual(r_status.returncode, 0, r_status.stderr)
-            status_data = json.loads(r_status.stdout)
-            self.assertEqual(status_data["topicCount"], 2)
-            self.assertEqual(len(status_data["openMistakes"]), 0)
-
-            r_list = run_cli(TRACKER_SCRIPT, ["list", "--today", "2026-12-04", "--json"], env=env)
-            self.assertEqual(r_list.returncode, 0, r_list.stderr)
-            self.assertEqual(len(json.loads(r_list.stdout)["subjects"]), 1)
-
-    def test_invalid_slug_rejected(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            env = {"OMNI_LEARN_HOME": td}
-            for bad_slug in ("../escape", "BadUpper", "a/b", "has space", ".."):
-                res = run_cli(TRACKER_SCRIPT, ["init", bad_slug], env=env)
-                self.assertNotEqual(res.returncode, 0, f"expected failure for slug {bad_slug!r}")
-
-    def test_detail_note_card_and_profile_detection(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            env = {"OMNI_LEARN_HOME": td}
-            r_init = run_cli(TRACKER_SCRIPT, ["init", "systems-101", "--title", "Systems Principles"], env=env)
-            self.assertEqual(r_init.returncode, 0, r_init.stderr)
-
-            profile_file = Path(td) / "systems-101" / "profile.md"
-            profile_file.write_text("# Profile\nFocus on formal proofs and exact invariants.\n", encoding="utf-8")
-            r_list = run_cli(TRACKER_SCRIPT, ["list", "--json"], env=env)
-            self.assertEqual(r_list.returncode, 0, r_list.stderr)
-            subj = json.loads(r_list.stdout)["subjects"][0]
-            self.assertTrue(subj["hasProfile"])
-            self.assertEqual(Path(subj["profilePath"]).resolve(), profile_file.resolve())
-
-            r_up = run_cli(
-                TRACKER_SCRIPT,
-                ["upsert-topic", "systems-101", "--module", "Storage", "--topic", "Write-Ahead Log", "--level", "2"],
-                env=env,
-            )
-            self.assertEqual(r_up.returncode, 0, r_up.stderr)
-
-            # Reject path traversal note slug
-            r_bad = run_cli(
-                TRACKER_SCRIPT,
-                ["save-note", "systems-101", "--topic", "Write-Ahead Log", "--note-slug", "../escape", "--essence", "bad"],
-                env=env,
-            )
-            self.assertNotEqual(r_bad.returncode, 0)
-
-            r_save = run_cli(
-                TRACKER_SCRIPT,
-                [
-                    "save-note",
-                    "systems-101",
-                    "--topic",
-                    "Write-Ahead Log",
-                    "--note-slug",
-                    "wal-durability",
-                    "--essence",
-                    "Flush sequential log records before mutating in-place pages.",
-                    "--definition",
-                    "LSN = Log Sequence Number; fsync barrier guarantees durability.",
-                    "--derivation",
-                    "1) Append log -> 2) fsync log -> 3) Dirty buffer pool -> 4) Checkpoint.",
-                    "--source",
-                    "ARIES paper Sec. 2",
-                    "--boundary",
-                    "Without fsync on commit, OS page cache loss still drops committed transactions.",
-                    "--json",
-                ],
-                env=env,
-            )
-            self.assertEqual(r_save.returncode, 0, r_save.stderr)
-            saved = json.loads(r_save.stdout)
-            self.assertEqual(saved["noteFile"], "notes/wal-durability.md")
-            self.assertTrue(Path(saved["path"]).is_file())
-
-            map_md = (Path(td) / "systems-101" / "00-map.md").read_text(encoding="utf-8")
-            self.assertIn("[查看](./notes/wal-durability.md)", map_md)
-
-            r_read = run_cli(TRACKER_SCRIPT, ["read-note", "systems-101", "Write-Ahead Log", "--json"], env=env)
-            self.assertEqual(r_read.returncode, 0, r_read.stderr)
-            read_data = json.loads(r_read.stdout)
-            self.assertIn("ARIES paper Sec. 2", read_data["content"])
-            self.assertIn("fsync barrier", read_data["content"])
-
-    def test_demo_mistakes_excluded_from_cli_markdown_and_html(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            env = {"OMNI_LEARN_HOME": td}
-            r_init = run_cli(TRACKER_SCRIPT, ["init", "demo-iso", "--title", "Demo Isolation", "--today", "2026-12-01"], env=env)
-            self.assertEqual(r_init.returncode, 0, r_init.stderr)
-
-            state_path = Path(td) / "demo-iso" / "state.json"
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-            state["mistakes"] = [
-                {
-                    "id": "M001",
-                    "topic": "Real Topic",
-                    "kind": "concept",
-                    "gap": "REAL_MISTAKE_VISIBLE",
-                    "fix": "Real fix",
-                    "source": "",
-                    "status": "open",
-                    "isDemo": False,
-                    "createdAt": "2026-12-01",
-                    "nextReviewAt": "2026-12-01",
-                    "resolvedAt": "",
-                    "resolutionNote": "",
-                },
-                {
-                    "id": "M002",
-                    "topic": "Demo Topic",
-                    "kind": "concept",
-                    "gap": "DEMO_MISTAKE_MUST_HIDE",
-                    "fix": "Demo fix",
-                    "source": "",
-                    "status": "open",
-                    "isDemo": True,
-                    "createdAt": "2026-12-01",
-                    "nextReviewAt": "2026-12-01",
-                    "resolvedAt": "",
-                    "resolutionNote": "",
-                },
-            ]
-            state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-
-            # Trigger markdown sync via upsert-topic
-            r_up = run_cli(
-                TRACKER_SCRIPT,
-                ["upsert-topic", "demo-iso", "--module", "Core", "--topic", "Real Topic", "--level", "2", "--today", "2026-12-02"],
-                env=env,
-            )
-            self.assertEqual(r_up.returncode, 0, r_up.stderr)
-
-            mistakes_md = (Path(td) / "demo-iso" / "02-mistakes.md").read_text(encoding="utf-8")
-            plan_md = (Path(td) / "demo-iso" / "01-plan.md").read_text(encoding="utf-8")
-            self.assertIn("REAL_MISTAKE_VISIBLE", mistakes_md)
-            self.assertNotIn("DEMO_MISTAKE_MUST_HIDE", mistakes_md)
-            self.assertNotIn("DEMO_MISTAKE_MUST_HIDE", plan_md)
-
-            r_due = run_cli(TRACKER_SCRIPT, ["due", "--today", "2026-12-02", "--json"], env=env)
-            due_data = json.loads(r_due.stdout)
-            self.assertEqual(len(due_data["openMistakes"]), 1)
-            self.assertEqual(due_data["openMistakes"][0]["id"], "M001")
-
-            r_status = run_cli(TRACKER_SCRIPT, ["status", "demo-iso", "--today", "2026-12-02", "--json"], env=env)
-            status_data = json.loads(r_status.stdout)
-            self.assertEqual(len(status_data["openMistakes"]), 1)
-
-            r_list = run_cli(TRACKER_SCRIPT, ["list", "--today", "2026-12-02", "--json"], env=env)
-            list_data = json.loads(r_list.stdout)
-            self.assertEqual(list_data["subjects"][0]["openMistakes"], 1)
-
-            r_html = run_cli(TRACKER_SCRIPT, ["export-html", "demo-iso", "--today", "2026-12-02", "--json"], env=env)
-            html_text = Path(json.loads(r_html.stdout)["output"]).read_text(encoding="utf-8")
-            self.assertIn("REAL_MISTAKE_VISIBLE", html_text)
-            self.assertNotIn("DEMO_MISTAKE_MUST_HIDE", html_text)
+    def test_invalid_slug_and_corrupt_state_produce_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            broken = home / "broken"
+            broken.mkdir()
+            file = broken / "state.json"
+            file.write_bytes(b'{"unfinished":')
+            for slug, error in [("../escape", "Invalid subject slug"), ("broken", "Expecting value")]:
+                result = run_cli(TRACKER_SCRIPT, ["--home", str(home), "status", slug])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+            listing = run_cli(TRACKER_SCRIPT, ["--home", str(home), "list", "--json"])
+            self.assertEqual(listing.returncode, 0, listing.stderr)
+            self.assertTrue(json.loads(listing.stdout)["warnings"])
+            self.assertEqual(file.read_bytes(), b'{"unfinished":')
 
 
 if __name__ == "__main__":

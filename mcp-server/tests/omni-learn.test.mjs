@@ -3,598 +3,300 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { assertValidSlug, prefixSvgIds, sanitizeSvg } from '../sanitize.mjs';
+import { spawn } from 'node:child_process';
+import { assertValidSlug, sanitizeSvg } from '../sanitize.mjs';
 import {
-  addMarginNote,
-  applyForgettingCurve,
-  expandMarginNoteToPage,
-  getFullWorkspaceSnapshot,
-  initSubject,
-  listModels,
-  loadState,
-  normalizeEscapedNewlines,
-  saveDetailNote,
-  savePage,
+  applyForgettingCurve, calibrateConcept, commitStudioTransaction, computeConceptStatus, getPage, getUnifiedReviewQueue,
+  getWarmupPack, listPages, loadState, projectUnifiedReviewQueue, refreshSubjectMarkdown, resetSubjectForV3FreshStart, resolveConceptId, reviewItem, reviewMistake,
 } from '../store.mjs';
-import { buildSummaryMapSvg } from '../summary-map.mjs';
 import { exportStudyGuide } from '../exporter.mjs';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const PLUGIN_ROOT = path.resolve(HERE, '..', '..');
-const SERVER_ENTRY = path.join(PLUGIN_ROOT, 'mcp-server', 'server.mjs');
-
-function makeTmpHome() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'omni-learn-test-'));
+const today = '2026-12-04';
+const slug = 'learning';
+const edition = (home, tx) => commitStudioTransaction(home, slug, { today, ...tx });
+function fixture(t) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-v3-test-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  return home;
 }
+function graph() {
+  return { draftId: 'graph', title: 'Goal', rootConceptId: 'root', commit: true,
+    subQuestions: [{ id: 'q1', question: 'Why?' }, { id: 'q2', question: 'Under which conditions?' }],
+    nodes: [
+      { conceptId: 'root', name: 'Goal', role: 'root' },
+      { conceptId: 'mid', name: 'Mechanism', role: 'intermediate', subQuestions: ['q1'] },
+      { conceptId: 'second', name: 'Condition', role: 'intermediate', subQuestions: ['q2'] },
+      { conceptId: 'base', name: 'Atomic premise', role: 'foundation', foundationReason: 'Directly assessable operation' },
+    ], edges: [
+      { id: 'rootmid', dependentId: 'root', prerequisiteId: 'mid', reason: 'Goal relies on the mechanism' },
+      { id: 'rootsecond', dependentId: 'root', prerequisiteId: 'second', reason: 'Goal depends on conditions' },
+      { id: 'midbase', dependentId: 'mid', prerequisiteId: 'base', reason: 'Mechanism uses the operation' },
+      { id: 'secondbase', dependentId: 'second', prerequisiteId: 'base', reason: 'Condition uses the operation' },
+    ] };
+}
+const lesson = (id, conceptId) => ({ id, conceptIds: [conceptId], title: 'Lesson ' + id, kind: 'whiteboard',
+  whitebox: { premises: ['A known rule'], derivation: 'Derivation using a missing rule' }, microCheck: { prompt: 'Explain the rule.' },
+  svg: '<svg viewBox="0 0 100 100"><text id="label" x="1" y="20">Diagram</text></svg>' });
+const read = (home) => loadState(home, slug, today);
+const dir = (home) => path.join(home, slug);
+const snapshot = (home) => Object.fromEntries(fs.readdirSync(home, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
+  .map((entry) => { const file = path.join(entry.parentPath ?? entry.path, entry.name); return [path.relative(home, file), fs.readFileSync(file).toString('base64')]; }));
 
-test('sanitizeSvg strips dangerous/unknown tags while preserving data-step, data-say, and single/double-quoted IDs', () => {
-  const dirty = `
-    <svg viewBox="0 0 400 200" onload="alert(1)">
-      <defs>
-        <marker id="arr"><path d="M0 0 L6 3 L0 6 Z"/></marker>
-        <marker id='arr2'><path d="M0 0 L6 3 L0 6 Z"/></marker>
-      </defs>
-      <script>alert('xss')</script>
-      <foreignObject><div>evil</div></foreignObject>
-      <customEvilTag data-x="1">bad</customEvilTag>
-      <g data-step="1" data-say="1" onclick="evil()">
-        <line x1="10" y1="10" x2="100" y2="10" marker-end="url(#arr)" marker-start="url('#arr2')" style="stroke:var(--ol-accent);background:url(https://evil.example/x)"/>
-        <a href="javascript:alert(2)"><text x="20" y="40">Safe Label</text></a>
-      </g>
-    </svg>
-  `;
-  const clean = sanitizeSvg(dirty);
-  assert.doesNotMatch(clean, /<script/i);
-  assert.doesNotMatch(clean, /<foreignObject/i);
-  assert.doesNotMatch(clean, /<customEvilTag/i);
-  assert.doesNotMatch(clean, /\sonclick=/i);
-  assert.doesNotMatch(clean, /\sonload=/i);
-  assert.doesNotMatch(clean, /javascript:/i);
-  assert.doesNotMatch(clean, /https:\/\/evil\.example/i);
-  assert.match(clean, /data-step="1"/);
-  assert.match(clean, /data-say="1"/);
-  assert.match(clean, /Safe Label/);
-  assert.match(clean, /url\(#arr\)/);
-
-  const prefixed = prefixSvgIds(clean, 'left');
-  assert.match(prefixed, /id="left_arr"/);
-  assert.match(prefixed, /id="left_arr2"/);
-  assert.match(prefixed, /url\(#left_arr\)/);
-  assert.match(prefixed, /url\(#left_arr2\)/);
-});
-
-test('UTF-8 BOM state.json loads cleanly, corrupt JSON throws without overwriting, and C++/C# detail notes do not collide', () => {
-  const home = makeTmpHome();
-  try {
-    initSubject(home, { slug: 'lang-sub', title: 'PL Theory', mode: 'tech', today: '2026-12-03' });
-    const statePath = path.join(home, 'lang-sub', 'state.json');
-    const raw = fs.readFileSync(statePath, 'utf8');
-    // Prefix UTF-8 BOM
-    fs.writeFileSync(statePath, `\uFEFF${raw}`, 'utf8');
-    const bomLoaded = loadState(home, 'lang-sub');
-    assert.equal(bomLoaded.title, 'PL Theory');
-
-    // C++ vs C# detail notes must NOT overwrite each other
-    const n1 = saveDetailNote(home, 'lang-sub', { topic: 'C++', essence: 'RAII and zero-cost abstractions' }, '2026-12-03');
-    const n2 = saveDetailNote(home, 'lang-sub', { topic: 'C#', essence: 'CLR managed memory and LINQ' }, '2026-12-03');
-    assert.notEqual(n1.relPath, n2.relPath, 'C++ and C# detail notes must get distinct filenames');
-    assert.match(fs.readFileSync(n1.absPath, 'utf8'), /RAII/);
-    assert.match(fs.readFileSync(n2.absPath, 'utf8'), /CLR/);
-    // Updating C++ must reuse its existing noteFile
-    const n1Again = saveDetailNote(home, 'lang-sub', { topic: 'C++', essence: 'RAII updated' }, '2026-12-03');
-    assert.equal(n1Again.relPath, n1.relPath);
-
-    // Corrupt JSON must THROW and NEVER silently overwrite existing state
-    fs.writeFileSync(statePath, '{ broken json', 'utf8');
-    assert.throws(() => loadState(home, 'lang-sub'), /Corrupt JSON/i);
-    assert.throws(() => initSubject(home, { slug: 'lang-sub', title: 'Clobber Attempt' }), /Corrupt JSON/i);
-    assert.equal(fs.readFileSync(statePath, 'utf8'), '{ broken json');
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
-});
-
-test('unbounded forgetting curve grows far beyond 14 days and multi-level 4-depth mindmap supports skeleton & collapse', () => {
-  // 1. Unbounded memory curve test (must NOT cap at 14 days!)
-  let card = { stabilityDays: 1, difficulty: 2.0, reps: 0, lapses: 0, streak: 0, createdAt: '2026-01-01', lastReviewedAt: '' };
-  let curDate = '2026-01-02';
-  const intervals = [];
-  for (let i = 0; i < 6; i++) {
-    card = { ...card, ...applyForgettingCurve(card, 'good', curDate) };
-    intervals.push(Math.round(card.stabilityDays));
-    curDate = card.nextReviewAt;
-  }
-  assert.ok(intervals[5] > 60, `After 6 successful recalls stability must exceed 60 days (no 14d cap), got ${JSON.stringify(intervals)}`);
-  for (let i = 1; i < intervals.length; i++) {
-    assert.ok(intervals[i] > intervals[i - 1], `Intervals must strictly increase: ${JSON.stringify(intervals)}`);
-  }
-  // Forgetting after 6 recalls retains partial stability (>1d) and increases difficulty
-  const lapsed = applyForgettingCurve(card, 'again', curDate);
-  assert.equal(lapsed.streak, 0);
-  assert.equal(lapsed.lapses, 1);
-  assert.ok(lapsed.difficulty > card.difficulty);
-
-  // 2. Multi-level 4-depth XMind tree + skeleton outline + collapse
-  const mockState = {
-    slug: 'distributed-systems',
-    title: 'Systems Fundamentals',
-    outline: [['Network Protocols'], ['Distributed Systems'], ['Operating Systems']],
-    topics: [
-      {
-        module: 'Distributed Systems',
-        path: ['Distributed Systems', 'Consensus', 'Raft'],
-        topic: 'Leader Election',
-        level: 3,
-        nextReviewAt: '2026-12-10',
-      },
-    ],
-    mistakes: [],
+test('staged graph, previous assessment, new page, margin note and cards commit at one revision with idempotent replay', (t) => {
+  const home = fixture(t);
+  const draft = graph();
+  const batch = edition(home, { subjectInit: { title: 'Subject' }, graphDraft: { ...draft, commit: false, nodes: draft.nodes.slice(0, 2), edges: draft.edges.slice(0, 1) } });
+  assert.equal(batch.revision, 1);
+  assert.equal(read(home).activeGraphId, '');
+  edition(home, { graphDraft: { ...draft, nodes: draft.nodes.slice(2), edges: draft.edges.slice(1) }, page: lesson('old', 'base') });
+  const tx = { operationId: 'turn-3', expectedRevision: 2,
+    previousMicroCheckUpdate: { pageId: 'old', status: 'passed', learnerAnswer: 'Rule reconstructed', attemptId: 'check-old' },
+    page: { ...lesson('new', 'mid'), parentPageId: 'old' },
+    marginNote: { targetPageId: 'new', term: 'Base', explanation: 'Use the verified operation', conceptId: 'base' },
+    detailNote: { conceptId: 'mid', essence: 'Core', definition: 'Definition', derivation: 'Reason', boundary: 'Limits' },
+    flashcards: [{ id: 'F004', conceptIds: ['mid'], front: 'What?', back: 'This.' }],
   };
-  const fullMap = buildSummaryMapSvg(mockState, { scope: 'all', today: '2026-12-03' });
-  assert.match(fullMap.svg, /Distributed Systems/);
-  assert.match(fullMap.svg, /Consensus/);
-  assert.match(fullMap.svg, /Raft/);
-  assert.match(fullMap.svg, /Leader Election/);
-  assert.match(fullMap.svg, /Operating Systems/);
-  assert.match(fullMap.svg, /待开启/);
-  assert.match(fullMap.svg, /data-mm-toggle=/);
+  const result = edition(home, tx);
+  const after = snapshot(home);
+  assert.deepEqual(edition(home, tx), result);
+  assert.deepEqual(snapshot(home), after);
+  const state = read(home);
+  assert.equal(state.revision, 3);
+  assert.equal(state.activePageId, 'new');
+  assert.equal(state.pageIndex.old.pageRevision, 3);
+  assert.equal(state.pageIndex.new.pageRevision, 3);
+  assert.equal(getPage(home, slug, 'old').microCheck.status, 'passed');
+  assert.equal(getPage(home, slug, 'new').marginNotes[0].conceptId, 'base');
+  assert.equal(state.learningRecords.base.mastery.verifiedLevel, 3);
+  assert.equal(state.learningRecords.base.memory.reps, 1);
+  assert.equal(computeConceptStatus('base', state, today).status, 'solid');
+  assert.equal(computeConceptStatus('mid', state, '2026-12-08').status, 'unlearned');
+  assert.equal(Object.getOwnPropertyDescriptor(JSON.parse(fs.readFileSync(path.join(dir(home), 'state.json'))), 'topics'), undefined);
+});
 
-  const collapsedMap = buildSummaryMapSvg(mockState, {
-    scope: 'all',
-    today: '2026-12-03',
-    collapsedIds: ['br_Distributed Systems'],
+test('preflight, conflicts and failed puts leave no content or state changes, while derived Markdown is retryable', (t) => {
+  const home = fixture(t);
+  assert.throws(() => edition(home, { subjectInit: {}, graphDraft: { ...graph(), edges: [] } }), /Unreachable|foundationReason/);
+  assert.deepEqual(fs.readdirSync(home), []);
+  edition(home, { subjectInit: {}, graphDraft: graph() });
+  const before = snapshot(home);
+  assert.throws(() => edition(home, { page: lesson('new', 'mid'), detailNote: { conceptId: 'mid', essence: 'Missing fields' } }), /Detail note/);
+  assert.throws(() => edition(home, { expectedRevision: 0, page: lesson('new', 'mid') }), /Revision conflict/);
+  assert.deepEqual(snapshot(home), before);
+  fs.writeFileSync(path.join(dir(home), 'notes'), 'force a file preparation error');
+  const blockedFiles = snapshot(home);
+  assert.throws(() => edition(home, { page: lesson('new', 'mid'),
+    detailNote: { conceptId: 'mid', essence: 'a', definition: 'b', derivation: 'c', boundary: 'd' } }), /ENOTDIR|ENOENT|EEXIST/);
+  assert.deepEqual(snapshot(home), blockedFiles);
+  assert.equal(fs.existsSync(path.join(dir(home), 'pages')), false);
+  const stateName = path.join(dir(home), 'state.json');
+  const rename = fs.renameSync;
+  fs.renameSync = (source, target) => {
+    if (target === stateName) throw Object.assign(new Error('Injected atomic rename failure'), { code: 'EIO' });
+    return rename(source, target);
+  };
+  try { assert.throws(() => edition(home, { page: lesson('new', 'mid') }), /Injected atomic/); }
+  finally { fs.renameSync = rename; }
+  assert.deepEqual(snapshot(home), blockedFiles);
+  fs.unlinkSync(path.join(dir(home), 'plan.md'));
+  fs.mkdirSync(path.join(dir(home), 'plan.md'));
+  assert.equal(edition(home, { page: lesson('new', 'mid') }).revision, 2);
+  assert.ok(getPage(home, slug, 'new'));
+  fs.rmdirSync(path.join(dir(home), 'plan.md'));
+  assert.deepEqual(refreshSubjectMarkdown(home, slug, { today }), []);
+  assert.match(fs.readFileSync(path.join(dir(home), 'plan.md'), 'utf8'), /2/);
+});
+
+test('independent writers serialize one revision and retry the winning operation id', async (t) => {
+  const home = fixture(t);
+  edition(home, { subjectInit: {}, graphDraft: graph() });
+  const run = (operationId) => new Promise((resolve, reject) => {
+    const script = `import {commitStudioTransaction} from ${JSON.stringify(new URL('../store.mjs', import.meta.url).href)};
+      const [home, slug, operationId, today] = process.argv.slice(1);
+      try { console.log(JSON.stringify(commitStudioTransaction(home, slug, {operationId, today, expectedRevision:1, subjectInit:{goal:operationId}}))); }
+      catch (error) { console.error(error.message); process.exitCode=1; }`;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, home, slug, operationId, today]);
+    let output = '', errors = '';
+    child.stdout.on('data', (chunk) => { output += chunk; });
+    child.stderr.on('data', (chunk) => { errors += chunk; });
+    child.once('error', reject);
+    child.once('close', (code) => resolve({ code, output, errors }));
   });
-  assert.doesNotMatch(collapsedMap.svg, /Leader Election/);
+  const both = await Promise.all([run('writer-a'), run('writer-b')]);
+  const winner = both.find(({ code }) => code === 0);
+  assert.equal(both.filter(({ code }) => code === 0).length, 1);
+  assert.match(both.find(({ code }) => code === 1).errors, /Revision conflict/);
+  const operation = JSON.parse(winner.output);
+  assert.equal(read(home).goal, operation.operationId);
+  assert.deepEqual(JSON.parse((await run(operation.operationId)).output), operation);
+  assert.equal(read(home).revision, 2);
 });
 
-test('path traversal slugs are rejected', () => {
-  assert.throws(() => assertValidSlug('../evil'));
-  assert.throws(() => assertValidSlug('a/b'));
-  assert.throws(() => assertValidSlug('UPPER'));
-  assert.equal(assertValidSlug('demo_subject-1'), 'demo_subject-1');
+test('required cycles, disconnected nodes, unaccounted questions, unsupported leaves, and bundled labels', (t) => {
+  const home = fixture(t);
+  const draft = graph();
+  const cycle = { dependentId: 'base', prerequisiteId: 'root', reason: 'Circular', id: 'cycle' };
+  assert.throws(() => edition(home, { subjectInit: {}, graphDraft: { ...draft, edges: [...draft.edges, cycle] } }),
+    /root \(Goal\) -> mid \(Mechanism\) -> base \(Atomic premise\) -> root \(Goal\)/);
+  assert.throws(() => edition(home, { subjectInit: {}, graphDraft: { ...draft, subQuestions: [...draft.subQuestions,
+    { id: 'q3', question: 'Uncovered' }] } }), /Uncovered sub-question: q3/);
+  assert.throws(() => edition(home, { subjectInit: {}, graphDraft: { ...draft, nodes: draft.nodes.map((n) => n.conceptId === 'base' ? { ...n, foundationReason: '' } : n) } }), /foundationReason/);
+  draft.nodes[3].name = '定义、计算与比较';
+  assert.match(edition(home, { subjectInit: {}, graphDraft: draft }).warnings.join('\n'), /Possible bundled concept base/);
 });
 
-test('backward-compatible with schemaVersion 1 state.json and isolates demo mistakes', () => {
-  const home = makeTmpHome();
-  try {
-    const dir = path.join(home, 'demo-sub');
-    fs.mkdirSync(path.join(dir, 'notes'), { recursive: true });
-    fs.writeFileSync(path.join(dir, 'profile.md'), '# Demo Profile\nStrict whitebox mode.\n', 'utf8');
-    fs.writeFileSync(
-      path.join(dir, 'state.json'),
-      JSON.stringify(
-        {
-          schemaVersion: 1,
-          slug: 'demo-sub',
-          title: 'Demo Systems',
-          mode: 'tech',
-          goal: 'Master internals',
-          deadline: '',
-          sources: [],
-          createdAt: '2026-12-01',
-          updatedAt: '2026-12-02',
-          topics: [
-            {
-              module: 'Core',
-              topic: 'TCP Handshake',
-              level: 3,
-              reviewCount: 2,
-              lastReviewedAt: '2026-12-02',
-              nextReviewAt: '2026-12-05',
-              notes: 'SYN/SYN-ACK/ACK state transitions',
-              source: 'RFC 9293',
-              noteFile: 'notes/tcp.md',
-            },
-          ],
-          mistakes: [
-            {
-              id: 'M001',
-              topic: 'TCP Handshake',
-              kind: 'derivation',
-              gap: 'Confused TIME_WAIT with CLOSE_WAIT',
-              fix: 'Active closer enters TIME_WAIT for 2MSL.',
-              source: 'RFC 9293',
-              status: 'open',
-              createdAt: '2026-12-02',
-              nextReviewAt: '2026-12-03',
-              resolvedAt: '',
-              resolutionNote: '',
-            },
-          ],
-          logs: [{ date: '2026-12-02', summary: 'Seeded legacy state.' }],
-        },
-        null,
-        2
-      ),
-      'utf8'
-    );
-    fs.writeFileSync(path.join(dir, 'notes', 'tcp.md'), '# 细节卡片：TCP Handshake\n\n## 一句话本质\n3-way sync.\n', 'utf8');
+test('discovery validates literal anchors, candidate decisions cannot introduce cycles, and plan order is enforced', (t) => {
+  const home = fixture(t);
+  edition(home, { subjectInit: {}, graphDraft: graph(), page: lesson('initial', 'mid') });
+  const sourceAnchor = { pageId: 'initial', pageRevision: 1, quote: 'using a missing rule' };
+  const discovery = { dependentId: 'mid', prerequisite: { conceptId: 'new-base', name: 'New rule', foundationReason: 'Elementary operation' },
+    kind: 'required', reason: 'Required for the derivation', sourceAnchor };
+  edition(home, { discoveredDependencies: [{ ...discovery, id: 'learned-prereq' }, { ...discovery, id: 'ungrounded', dependentId: 'base',
+    prerequisite: { conceptId: 'root' }, sourceAnchor: { ...sourceAnchor, quote: 'invented quote' } }] });
+  const state = read(home);
+  assert.equal(state.dependencyGraphs.graph.edges.find((edge) => edge.id === 'learned-prereq').status, 'active');
+  assert.equal(state.dependencyGraphs.graph.edges.find((edge) => edge.id === 'ungrounded').status, 'candidate');
+  const decision = { graphId: 'graph', edgeId: 'ungrounded' };
+  assert.throws(() => edition(home, { candidateDecision: { ...decision, decision: 'confirm' } }), /cycle/);
+  const step = (conceptId) => ({ conceptId, action: 'learn', estMinutes: 3, why: 'Reason', passCriteria: 'Reconstruct', fallbackAction: 'Repeat' });
+  const plan = { graphRevision: 2, stateRevision: 2, rationale: 'Sequence', steps: [step('mid'), step('base')] };
+  assert.throws(() => edition(home, { studyPlan: plan }), /precedes required/);
+  const saved = edition(home, { studyPlan: { ...plan, steps: ['base', 'new-base', 'mid', 'second', 'root'].map(step) } });
+  assert.ok(saved.planId);
+  edition(home, { candidateDecision: { ...decision, decision: 'reject' } });
+  assert.equal(read(home).dependencyGraphs.graph.activePlan, null);
+  assert.throws(() => edition(home, { studyPlan: plan }), /snapshot is stale/);
+});
 
-    const loaded = loadState(home, 'demo-sub');
-    assert.equal(loaded.topics.length, 1);
-    assert.equal(loaded.topics[0].noteFile, 'notes/tcp.md');
-    assert.equal(loaded.mistakes[0].id, 'M001');
+test('concept IDs are shared across graphs, confirmed aliases use NFC, and homonyms remain independent', (t) => {
+  const home = fixture(t);
+  edition(home, { subjectInit: {}, graphDraft: graph(), memoryUpdates: [{ conceptId: 'accent', name: 'Café', aliases: ['  Shared   Name '] }] });
+  edition(home, { memoryUpdates: [{ name: 'Cafe\u0301', summary: 'Canonical' }, { name: 'Shared Name', learningObjective: 'Ask' }] });
+  let state = read(home);
+  assert.equal(resolveConceptId(state, 'Shared\tName'), 'accent');
+  assert.equal(state.concepts.accent.name, 'Café');
+  assert.equal(state.concepts.accent.learningObjective, 'Ask');
+  edition(home, { memoryUpdates: [{ conceptId: 'other-accent', name: 'Café' }] });
+  assert.equal(resolveConceptId(read(home), 'Café'), '');
+  assert.throws(() => edition(home, { memoryUpdates: [{ name: 'Café' }] }), /Ambiguous concept name/);
+  edition(home, { graphDraft: { ...graph(), draftId: 'other-graph' } });
+  calibrateConcept(home, slug, 'base', 'solid', { today });
+  state = read(home);
+  assert.equal(state.dependencyGraphs.graph.nodes.base.conceptId, state.dependencyGraphs['other-graph'].nodes.base.conceptId);
+  assert.equal(computeConceptStatus('base', state, today).status, 'solid');
+});
 
-    const page = savePage(home, 'demo-sub', {
-      title: 'TCP State Machine',
-      kind: 'whiteboard',
-      stack: [{ topic: 'TCP Handshake', level: '主线' }],
-      whitebox: {
-        derivation: 'Step 1\\nStep 2 with code `\\n` kept intact.',
-      },
-      svg: '<svg viewBox="0 0 600 260"><g data-step="1"><rect x="10" y="10" width="120" height="40"/></g></svg>',
-    });
-    assert.equal(page.whitebox.derivation, 'Step 1\nStep 2 with code `\\n` kept intact.');
-    assert.equal(normalizeEscapedNewlines('A\\nB'), 'A\nB');
-    // Auto-collected into models gallery without any manual bookmark click!
-    const autoModels = listModels(home, 'demo-sub');
-    assert.ok(autoModels.some((m) => m.sourcePageId === page.id), 'Whiteboard SVG must auto-collect into review gallery');
-    const { note } = addMarginNote(home, 'demo-sub', page.id, {
-      anchorText: '2MSL',
-      term: '2MSL',
-      explanation: 'Maximum Segment Lifetime x 2 prevents stale packets.',
-      prereqs: ['Sequence Number Wrap'],
-    });
-    const expanded = expandMarginNoteToPage(home, 'demo-sub', page.id, note.id);
-    assert.equal(expanded.page.parentPageId, page.id);
-    assert.equal(expanded.page.stack.length, 2);
-
-    const summaryAll = buildSummaryMapSvg(loadState(home, 'demo-sub'), { scope: 'all', today: '2026-12-03' });
-    assert.match(summaryAll.svg, /<svg /);
-    assert.match(summaryAll.svg, /TCP Handshake/);
-
-    // Overdue topic (nextReviewAt < today) must appear in scope='today' summary map
-    const summaryOverdue = buildSummaryMapSvg(loadState(home, 'demo-sub'), { scope: 'today', today: '2026-12-10' });
-    assert.match(summaryOverdue.svg, /TCP Handshake/);
-    assert.match(summaryOverdue.svg, /共 1 \/ 1 个知识点/);
-
-    const expCompact = exportStudyGuide(home, 'demo-sub', { layout: 'compact', today: '2026-12-03' });
-    const expSpacious = exportStudyGuide(home, 'demo-sub', { layout: 'spacious', today: '2026-12-03' });
-    assert.ok(fs.existsSync(expCompact.filePath));
-    assert.ok(fs.existsSync(expSpacious.filePath));
-    assert.match(expCompact.html, /精简速查讲义/);
-    assert.match(expSpacious.html, /完整图解/);
-    for (const cssVar of ['--ol-accent-bg', '--ol-danger-bg', '--ol-warning-bg', '--ol-success-bg', '--ol-surface-2', '--ol-border-subtle']) {
-      assert.ok(expSpacious.html.includes(cssVar), `Spacious export must define print CSS var ${cssVar}`);
-    }
-
-    const snap = getFullWorkspaceSnapshot(home, 'demo-sub', '2026-12-03');
-    assert.equal(snap.hasProfile, true);
-    assert.equal(snap.pages.length, 2);
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+test('BOM v1/v2 migration preserves history, page-linked aliases, real F003 lapse and never-reviewed F004', (t) => {
+  const home = fixture(t);
+  const target = dir(home);
+  fs.mkdirSync(path.join(target, 'pages'), { recursive: true });
+  const raw = { schemaVersion: 2, slug, topics: [
+    { topic: '按比例分配社会总劳动时间', level: 2, pageIds: ['child'], prerequisites: ['其他'] }, { topic: '其他', level: 0 }],
+  flashcards: [{ id: 'F003', topic: '按比例分配社会总劳动时间', reps: 0, lapses: 1, streak: 0, lastReviewedAt: today },
+    { id: 'F004', topic: '其他', reps: 0, lapses: 0, nextReviewAt: today }], activePageId: 'p1' };
+  const stateFile = path.join(target, 'state.json');
+  const legacy = '\uFEFF' + JSON.stringify(raw);
+  fs.writeFileSync(stateFile, legacy);
+  fs.writeFileSync(path.join(target, 'pages', 'p1.json'), JSON.stringify({ id: 'p1', title: 'Parent', marginNotes: [{ term: '社会总劳动时间的按比例分配', expandedPageId: 'child' }] }));
+  fs.writeFileSync(path.join(target, 'pages', 'child.json'), JSON.stringify({ id: 'child', topic: '按比例分配社会总劳动时间', title: 'Child' }));
+  for (const version of [1, 2]) {
+    fs.writeFileSync(stateFile, '\uFEFF' + JSON.stringify({ ...raw, schemaVersion: version }));
+    const state = read(home);
+    assert.equal(state.schemaVersion, 3);
+    assert.equal(resolveConceptId(state, '社会总劳动时间的按比例分配'), state.flashcards[0].conceptIds[0]);
+    assert.equal(computeConceptStatus(state.flashcards[0].conceptIds[0], state, today).status, 'review');
+    assert.equal(computeConceptStatus(state.flashcards[1].conceptIds[0], state, today).status, 'unlearned');
+    assert.deepEqual(state.legacyArchive.topics, raw.topics);
+    assert.equal(listPages(home, slug).length, 2);
   }
+  assert.equal(fs.readFileSync(stateFile, 'utf8'), legacy);
+  edition(home, { subjectInit: { title: 'Migrated' } });
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).schemaVersion, 3);
+  fs.writeFileSync(stateFile, '{broken');
+  assert.throws(() => edition(home, { subjectInit: {} }), /Corrupt JSON/);
+  assert.equal(fs.readFileSync(stateFile, 'utf8'), '{broken');
 });
 
-test('full MCP stdio protocol end-to-end: unified open_studio (<15KB pointer), pre-validation, isDemo guard, pagination, and APP_ONLY tools', async () => {
-  const home = makeTmpHome();
-  const sampleDoc = path.join(home, 'sample-paper.md');
-  const filler = 'Invariant proof body text explaining consensus safety guarantees. '.repeat(350); // ~23k chars
-  fs.writeFileSync(
-    sampleDoc,
-    `# Chapter 1: Core Mechanism\nFirst body sentence right under heading.\n\n## Section 1.1\n\n${filler}\n\n## Deep Tail Section\n\nTAIL_MARKER_25K_REACHED: formal proof step at end of long document.\n`,
-    'utf8'
-  );
+test('four states prioritize calibration, verifiable recall and mistakes without faking card history', (t) => {
+  const home = fixture(t);
+  edition(home, { subjectInit: {}, graphDraft: graph(), flashcards: [{ id: 'F004', conceptId: 'base', front: 'q', back: 'a' }],
+    memoryUpdates: [{ conceptId: 'mid', exposure: 'studied', level: 2, pendingVerification: true }] });
+  const project = (id, date = today) => computeConceptStatus(id, read(home), date);
+  assert.equal(project('base', '2026-12-10').status, 'unlearned');
+  assert.equal(project('mid').status, 'shallow');
+  assert.equal(project('mid').reasonCode, 'pending_verification');
+  const cards = read(home).flashcards;
+  calibrateConcept(home, slug, 'base', 'solid', { today });
+  assert.equal(project('base').status, 'solid');
+  assert.equal(project('base').reviewAfter, '2026-12-11');
+  assert.equal(project('base', '2026-12-11').reasonCode, 'calibration_expired');
+  assert.deepEqual(read(home).flashcards, cards);
+  calibrateConcept(home, slug, 'base', 'review', { today });
+  assert.equal(project('base').source, 'calibration');
+  // Never synthesize fake concept-kind flashcards into warmup/review card queues; surface them cleanly under reviewConcepts.
+  assert.equal(getWarmupPack(home, slug, today).items.some((item) => item.kind === 'concept'), false);
+  assert.ok(getUnifiedReviewQueue(home, slug, { filter: 'due', today }).reviewConcepts.some((c) => c.conceptId === 'base'));
+  // A malformed legacy flashcard missing back must NEVER enter the queue or suppress reviewConcepts!
+  const malformedState = read(home);
+  malformedState.flashcards.push({ id: 'F_BAD', conceptIds: ['base'], front: 'Only front', back: '', nextReviewAt: today, reps: 0, lapses: 0 });
+  const badQueue = projectUnifiedReviewQueue(malformedState, { filter: 'due', today });
+  assert.equal(badQueue.items.some((i) => i.itemId === 'F_BAD'), false);
+  assert.ok(badQueue.reviewConcepts.some((c) => c.conceptId === 'base'));
+  calibrateConcept(home, slug, 'base', 'unlearned', { today });
+  assert.equal(project('base').effectiveLevel, 0);
+  assert.equal(project('base').nextCheckAt, '');
+  const later = '2026-12-05';
+  reviewItem(home, slug, 'flashcard', 'F004', 'again', { today: later });
+  assert.equal(project('base', later).status, 'review');
+  assert.equal(project('base', later).hasRealRecall, true);
+});
 
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [SERVER_ENTRY],
-    env: { ...process.env, OMNI_LEARN_HOME: home },
-  });
-  const client = new Client({ name: 'omni-learn-test-client', version: '1.1.0' }, { capabilities: {} });
+test('reviewMistake uses the previous interval and resolution and demo items are excluded from daily counts', (t) => {
+  const home = fixture(t);
+  const target = dir(home);
+  fs.mkdirSync(target);
+  const previous = { id: 'M001', topic: 'Premise', status: 'open', reviewCount: 4, stabilityDays: 10, difficulty: 2.2,
+    lastReviewedAt: '2026-11-24', nextReviewAt: today, question: 'Real question', gap: 'Error', fix: 'Correction' };
+  fs.writeFileSync(path.join(target, 'state.json'), JSON.stringify({ slug, topics: [{ topic: 'Premise', level: 2 }], mistakes: [previous,
+    { ...previous, id: 'M002' }, { ...previous, id: 'M003', isDemo: true }] }));
+  reviewMistake(home, slug, 'M001', 'good', { today });
+  const reviewed = read(home).mistakes[0];
+  assert.equal(reviewed.stabilityDays, applyForgettingCurve(previous, 'good', today).stabilityDays);
+  assert.ok(reviewed.stabilityDays > applyForgettingCurve({ ...previous, lastReviewedAt: today }, 'good', today).stabilityDays);
+  reviewMistake(home, slug, 'M002', 'resolved', { today });
+  const queue = getUnifiedReviewQueue(home, slug, { filter: 'all', today });
+  assert.equal(queue.completedToday, 1);
+  assert.deepEqual(queue.items.map((item) => item.itemId), ['M001']);
+  // Filtering by flashcard/mistake must preserve full bank total & per-kind counts (never regressing 全部题库 to 0)
+  const flashOnly = getUnifiedReviewQueue(home, slug, { filter: 'flashcard', today });
+  assert.equal(flashOnly.total, 1);
+  assert.equal(flashOnly.filteredTotal, 0);
+  assert.equal(flashOnly.flashcardCount, 0);
+  assert.equal(flashOnly.mistakeCount, 1);
+  assert.throws(() => reviewMistake(home, slug, 'M003', 'good', { today }), /not found/);
+});
 
-  try {
-    await client.connect(transport);
-
-    // 1. Check UI Resource
-    const resList = await client.listResources();
-    const uiRes = resList.resources.find((r) => r.uri === 'ui://omni-learn/app.html');
-    assert.ok(uiRes, 'ui://omni-learn/app.html resource must exist');
-    assert.equal(uiRes.mimeType, 'text/html;profile=mcp-app');
-
-    const readRes = await client.readResource({ uri: 'ui://omni-learn/app.html' });
-    const html = readRes.contents[0].text;
-    assert.ok(html.length > 5000 && html.length < 10 * 1024 * 1024, 'bundled UI must be non-empty and under 10 MiB');
-    assert.doesNotMatch(html, /<script[^>]+src=["']https?:/i, 'no external script CDN allowed under strict CSP');
-    assert.doesNotMatch(html, /<link[^>]+href=["']https?:/i, 'no external stylesheet CDN allowed under strict CSP');
-
-    // 2. Check Tool metadata & unified aux_pane open_studio (no separate publish_turn)
-    const toolList = await client.listTools();
-    const byName = new Map(toolList.tools.map((t) => [t.name, t]));
-    assert.ok(byName.has('get_study_context'));
-    assert.ok(byName.has('open_studio'));
-    assert.ok(byName.has('load_source_doc'));
-    assert.equal(byName.has('publish_turn'), false, 'publish_turn must be unified into open_studio');
-    assert.deepEqual(byName.get('app_list_models')?._meta?.ui?.visibility, ['app']);
-
-    const openMeta = byName.get('open_studio')._meta;
-    assert.equal(openMeta?.ui?.resourceUri, 'ui://omni-learn/app.html');
-    const eps = openMeta?.['com.google.antigravity/ui']?.entrypoints || [];
-    assert.deepEqual(
-      eps.map((e) => e.type).sort(),
-      ['aux_pane', 'global']
-    );
-
-    const appOnlyTool = byName.get('app_get_workspace');
-    assert.deepEqual(appOnlyTool?._meta?.ui?.visibility, ['app']);
-
-    // 3. Entrypoint launch with empty {}
-    const emptyOpen = await client.callTool({ name: 'open_studio', arguments: {} });
-    assert.equal(emptyOpen.structuredContent.activeSlug, '');
-    assert.equal(emptyOpen.structuredContent.pointerOnly, true);
-
-    // 4. Atomic unified open_studio creates subject + whiteboard + topic + detailNote + mistakes
-    const pub = await client.callTool({
-      name: 'open_studio',
-      arguments: {
-        slug: 'algo-demo',
-        subjectInit: { title: 'Algorithm Internals', mode: 'tech', goal: 'Whitebox mastery' },
-        page: {
-          title: 'Binary Search Invariants',
-          topic: 'Binary Search Invariants',
-          kind: 'whiteboard',
-          stack: [{ topic: 'Binary Search Invariants', level: '主线' }],
-          summary: 'Loop invariant guarantees convergence without infinite loops.',
-          whitebox: {
-            premises: ['Monotonic predicate f(x)'],
-            derivation: 'Maintain f(lo)=false and f(hi)=true; mid shrinks interval strictly.',
-            counterExample: 'Using mid = (lo+hi)/2 with lo=mid causes infinite loop when hi=lo+1.',
-            source: 'CLRS Ch.2',
-          },
-          svg: '<svg viewBox="0 0 700 280"><g data-step="1"><rect x="20" y="40" width="200" height="60"/></g><g data-say="1"><text x="20" y="130">Step 1 invariant</text></g></svg>',
-          steps: [{ say: 'Step 1 invariant' }],
-          blackboxTerms: [{ term: 'Loop Invariant', brief: 'Holds before and after every iteration' }],
-          nextRecommendation: { kind: 'retell', label: '🎤 30秒复述双图', prompt: '' },
-        },
-        memoryUpdates: [
-          {
-            topic: 'Binary Search Invariants',
-            level: 2,
-            module: 'Search',
-            notes: 'Half-open [lo, hi) avoids off-by-one.',
-            path: ['Algorithms', 'Searching'],
-            prerequisites: ['Monotonic Predicate'],
-            evidenceNote: 'Completed whiteboard step 1',
-          },
-          {
-            topic: 'Monotonic Predicate',
-            level: 0,
-            module: 'Search',
-            path: ['Algorithms', 'Searching'],
-            notes: 'Missing prereq',
-          },
-        ],
-        flashcards: [
-          {
-            topic: 'Binary Search Invariants',
-            front: 'Why does half-open [lo, hi) avoid infinite loops in binary search?',
-            back: 'Because mid = floor((lo+hi)/2) strictly shrinks hi-lo on every branch.',
-          },
-        ],
-        detailNote: {
-          topic: 'Binary Search Invariants',
-          noteSlug: 'binary-search',
-          essence: 'Shrink search space by preserving boundary invariants.',
-          definition: 'f(lo)=0, f(hi)=1, stop when hi-lo==1',
-          derivation: 'Each iteration strictly halves hi-lo.',
-          boundary: 'Fails if array is unsorted or non-monotonic.',
-        },
-        mistakes: [
-          {
-            topic: 'Binary Search Invariants',
-            kind: 'boundary',
-            gap: 'Off-by-one infinite loop on 2-element interval',
-            fix: 'Check rounding direction against update branch.',
-          },
-          {
-            topic: 'Binary Search Invariants',
-            kind: 'concept',
-            gap: 'Simulated demo error',
-            fix: 'Should not appear in real 02-mistakes.md',
-            isDemo: true,
-          },
-        ],
-        today: '2026-12-03',
-      },
-    });
-    assert.equal(pub.structuredContent.pointerOnly, true);
-    const wbPageId = pub.structuredContent.activePageId;
-    assert.ok(wbPageId);
-    assert.ok(Buffer.byteLength(JSON.stringify(pub), 'utf8') < 15 * 1024, 'open_studio response must stay under 15 KB');
-
-    const wsAfterPub = await client.callTool({ name: 'app_get_workspace', arguments: { slug: 'algo-demo' } });
-    assert.equal(wsAfterPub.structuredContent.subject.topics.length, 2);
-
-    // 4b. Pre-validation rejects bad payload with ZERO half-turn disk writes
-    const pageCountBeforeBad = wsAfterPub.structuredContent.pages.length;
-    const badRes = await client.callTool({
-      name: 'open_studio',
-      arguments: {
-        slug: 'algo-demo',
-        page: { title: 'Should Never Persist', kind: 'whiteboard' },
-        detailNote: { topic: 'Bad', noteSlug: '../escape', essence: 'nope' },
-      },
-    });
-    assert.equal(badRes.isError, true, 'Invalid detailNote.noteSlug must fail pre-validation');
-    const wsAfterBad = await client.callTool({ name: 'app_get_workspace', arguments: { slug: 'algo-demo' } });
-    assert.equal(wsAfterBad.structuredContent.pages.length, pageCountBeforeBad, 'Pre-validation must prevent half-turn page write');
-
-    // Verify demo mistake is NOT written to real 02-mistakes.md
-    const mistakesMd = fs.readFileSync(path.join(home, 'algo-demo', '02-mistakes.md'), 'utf8');
-    assert.match(mistakesMd, /Off-by-one/);
-    assert.doesNotMatch(mistakesMd, /Simulated demo error/);
-
-    // 4c. Quiz page with isDemo item -> server auto-enforces isDemo via quizPageId + quizItemIndex
-    const quizPub = await client.callTool({
-      name: 'open_studio',
-      arguments: {
-        slug: 'algo-demo',
-        page: {
-          title: 'Demo Quiz',
-          kind: 'quiz',
-          quiz: {
-            mode: 'variant_ladder',
-            items: [{ tier: 'example', prompt: 'Demo Q', hint: 'Demo hint', isDemo: true }],
-          },
-        },
-        today: '2026-12-03',
-      },
-    });
-    const quizPageId = quizPub.structuredContent.activePageId;
-    await client.callTool({
-      name: 'open_studio',
-      arguments: {
-        slug: 'algo-demo',
-        mistakes: [
-          {
-            topic: 'Binary Search Invariants',
-            kind: 'concept',
-            gap: 'Auto-detected demo quiz gap',
-            fix: 'Should stay filtered even when caller omits isDemo',
-            quizPageId,
-            quizItemIndex: 0,
-          },
-        ],
-        today: '2026-12-03',
-      },
-    });
-    const mistakesMd2 = fs.readFileSync(path.join(home, 'algo-demo', '02-mistakes.md'), 'utf8');
-    assert.doesNotMatch(mistakesMd2, /Auto-detected demo quiz gap/);
-
-    // 5. Attach margin note with blockId + occurrence & expand via APP_ONLY tool
-    const marginRes = await client.callTool({
-      name: 'open_studio',
-      arguments: {
-        slug: 'algo-demo',
-        marginNote: {
-          targetPageId: wbPageId,
-          anchorText: 'Monotonic predicate',
-          anchorBlockId: 'wb-premise-0',
-          anchorOccurrence: 0,
-          term: 'Monotonic Predicate',
-          explanation: 'A boolean property that flips from false to true at most once.',
-          prereqs: ['Total Order'],
-        },
-        today: '2026-12-03',
-      },
-    });
-    const noteId = marginRes.structuredContent.focusNoteId;
-    assert.ok(noteId);
-
-    const expandRes = await client.callTool({
-      name: 'app_expand_note_to_page',
-      arguments: { slug: 'algo-demo', pageId: wbPageId, noteId },
-    });
-    assert.equal(expandRes.structuredContent.activePage.parentPageId, wbPageId);
-    assert.equal(expandRes.structuredContent.activePage.stack[0].pageId, wbPageId);
-
-    // 6. Retell diff + 50 saved mental models -> open_studio payload STILL < 15 KB!
-    const retellRes = await client.callTool({
-      name: 'open_studio',
-      arguments: {
-        slug: 'algo-demo',
-        page: {
-          title: 'Retell: Binary Search',
-          kind: 'retell_diff',
-          retell: {
-            learnerText: 'Just cut array in half until equal.',
-            verdict: 'Missed boundary invariant and termination guarantee.',
-            learnerSvg: '<svg viewBox="0 0 400 200"><rect x="10" y="10" width="120" height="40" stroke="var(--ol-danger)"/></svg>',
-            correctedSvg: '<svg viewBox="0 0 400 200"><rect x="10" y="10" width="120" height="40" stroke="var(--ol-success)"/></svg>',
-            modelName: 'Binary Search Invariant Model',
-            gaps: ['Termination condition'],
-          },
-        },
-        today: '2026-12-03',
-      },
-    });
-    const retellPageId = retellRes.structuredContent.activePageId;
-
-    const bigSvg = `<svg viewBox="0 0 400 200"><rect x="10" y="10" width="120" height="40"/><text x="20" y="30">${'M'.repeat(2400)}</text></svg>`;
-    for (let i = 0; i < 50; i++) {
-      await client.callTool({
-        name: 'app_save_mental_model',
-        arguments: {
-          slug: 'algo-demo',
-          title: `Model ${i + 1}`,
-          svg: bigSvg,
-          ...(i === 0 ? { sourcePageId: retellPageId } : {}),
-        },
-      });
-    }
-    const slimCheck = await client.callTool({ name: 'open_studio', arguments: { slug: 'algo-demo' } });
-    const slimBytes = Buffer.byteLength(JSON.stringify(slimCheck), 'utf8');
-    assert.ok(slimBytes < 15 * 1024, `open_studio must stay <15KB even with 50 models, got ${slimBytes}`);
-
-    const modelsList = await client.callTool({ name: 'app_list_models', arguments: {} });
-    assert.ok(modelsList.structuredContent.models.length >= 50, `Expected >=50 models, got ${modelsList.structuredContent.models.length}`);
-
-    // 7. Manual Memory Graph calibration, Flashcard review, Summary Map, Export, and full-doc paginated load_source_doc
-    const auditRes = await client.callTool({
-      name: 'app_update_topic_level',
-      arguments: { slug: 'algo-demo', topic: 'Monotonic Predicate', level: 3 },
-    });
-    const updatedTopic = auditRes.structuredContent.subject.topics.find((t) => t.topic === 'Monotonic Predicate');
-    assert.equal(updatedTopic.level, 3);
-
-    const revCardRes = await client.callTool({
-      name: 'app_review_flashcard',
-      arguments: { slug: 'algo-demo', cardId: 'F001', outcome: 'good' },
-    });
-    assert.equal(revCardRes.structuredContent.subject.flashcards[0].reps, 1);
-    assert.equal(revCardRes.structuredContent.subject.flashcards[0].stabilityDays, 2);
-
-    const flashRes = await client.callTool({
-      name: 'app_review_mistake',
-      arguments: { slug: 'algo-demo', mistakeId: 'M001', outcome: 'resolved' },
-    });
-    assert.equal(flashRes.structuredContent.subject.mistakes.find((m) => m.id === 'M001').status, 'resolved');
-
-    const mapRes = await client.callTool({
-      name: 'app_get_summary_map',
-      arguments: { slug: 'algo-demo', scope: 'all' },
-    });
-    assert.match(mapRes.structuredContent.svg, /<svg /);
-
-    const expRes = await client.callTool({
-      name: 'app_export_guide',
-      arguments: { slug: 'algo-demo', layout: 'compact' },
-    });
-    assert.ok(fs.existsSync(expRes.structuredContent.filePath));
-
-    // Paginate past 20k chars and verify heading/body split on first chunk
-    const docHead = await client.callTool({
-      name: 'load_source_doc',
-      arguments: { targetPath: sampleDoc, chunkOffset: 0, chunkSize: 1200 },
-    });
-    const ch1Block = docHead.structuredContent.blocks.find((b) => b.heading === 'Chapter 1: Core Mechanism');
-    assert.ok(ch1Block, 'Heading block must be split cleanly from body');
-    assert.match(ch1Block.text, /First body sentence right under heading/);
-    assert.equal(docHead.structuredContent.hasMore, true);
-
-    const docTail = await client.callTool({
-      name: 'load_source_doc',
-      arguments: { targetPath: sampleDoc, chunkOffset: 20000, chunkSize: 8000 },
-    });
-    assert.match(docTail.structuredContent.text, /TAIL_MARKER_25K_REACHED/);
-
-    // 8. Context check returns full textual context for the model (traceStack, recent pages, mastered, notes)
-    const ctxRes = await client.callTool({
-      name: 'get_study_context',
-      arguments: { slug: 'algo-demo', today: '2026-12-03' },
-    });
-    assert.equal(ctxRes.structuredContent.activeSlug, 'algo-demo');
-    assert.equal(ctxRes.structuredContent.detailNotesIndex.length, 1);
-    const ctxText = ctxRes.content[0].text;
-    assert.match(ctxText, /Monotonic Predicate/);
-    assert.match(ctxText, /Binary Search Invariants/);
-    assert.match(ctxText, /notes\/binary-search\.md/);
-    assert.match(ctxText, /Recent pages:/i);
-  } finally {
-    await client.close();
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+test('print export is revision-stamped, escaped and page-derived, and fresh-start clears only content collections', (t) => {
+  const home = fixture(t);
+  edition(home, { subjectInit: { title: '<script>escape</script>' }, graphDraft: graph(), page: lesson('old', 'base'),
+    flashcards: [{ id: 'F004', conceptId: 'base', front: 'q', back: 'a' }], detailNote: { conceptId: 'base', essence: 'E', definition: 'D', derivation: 'D', boundary: 'B' } });
+  const model = path.join(dir(home), 'models.json');
+  fs.writeFileSync(model, 'old separate diagram archive');
+  const before = read(home);
+  const exported = exportStudyGuide(home, slug, { today });
+  assert.equal(exported.revision, before.revision);
+  assert.match(exported.html, /data-state-revision="1"/);
+  assert.match(exported.html, /<svg[\s\S]+Diagram/);
+  assert.doesNotMatch(exported.html, /<script>|old separate diagram archive/);
+  assert.throws(() => assertValidSlug('../escape'), /Invalid/);
+  assert.doesNotMatch(sanitizeSvg('<svg><script>x</script><text onclick="x()">keep</text></svg>'), /script|onclick/);
+  const reset = resetSubjectForV3FreshStart(home, slug, { today });
+  const after = read(home);
+  assert.equal(reset.revision, before.revision + 1);
+  assert.deepEqual(reset.warnings, []);
+  for (const field of ['concepts', 'learningRecords', 'flashcards', 'mistakes']) assert.deepEqual(after[field], before[field]);
+  assert.equal(after.activePageId, '');
+  assert.deepEqual(after.dependencyGraphs, {});
+  assert.deepEqual(listPages(home, slug), []);
+  for (const target of ['models.json', 'pages', 'notes', 'exports']) assert.equal(fs.existsSync(path.join(dir(home), target)), false);
 });

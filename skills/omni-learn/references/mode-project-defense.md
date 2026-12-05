@@ -5,14 +5,14 @@
 ## 阶段一：原件加载与精读映射（Zero-Hallucination Audit）
 
 1. 先调用 MCP 工具 `load_source_doc` 扫描用户指定的文档与源码目录（`outlineOnly: true` 看全景，再按 `chunkOffset`/`chunkSize` 切片读关键章节与核心源码）。
-2. 调用 1 次 `open_studio(slug, page={ kind: "reading", readingBlocks, readingMeta, whitebox, blackboxTerms, nextRecommendation })` 把核心原文段落推送到右侧 **Omni-Learn** 精读区：
-   - 同步把高危底层术语（评委最爱追问的 2–3 个核心算法/实现词）填入 `blackboxTerms`，方便学习者直接在原文段落上划词贴白盒小纸条；
-   - 在 `memoryUpdates` 中按高危度登记 `level 0` 待吃透清单。
+2. 若论文/工程涉及多层前置原理，可先用 `graphDraft` 建出「答辩核心问题 → 关键模块 → 底层数学/算法前置」的依赖图；同时调用 `open_studio(slug, page={ kind: "reading", readingBlocks, readingMeta, prereqTerms, whitebox, microCheck })` 把核心原文段落推送到右侧精读区：
+   - 把评委最爱追问的 2–3 个高危底层术语写入 `prereqTerms`，方便学习者直接在原文段落上划词贴旁白速解或深挖；
+   - 在 `memoryUpdates` 中登记高危待吃透概念。
 
-## 阶段二：按高危度栈式白盒补课（Reverse Mastery）
+## 阶段二：按高危度深度优先白盒补课（Reverse Mastery）
 
 - 每次只啃 **1 个高危模块**，用 `open_studio(slug, page={ kind: "whiteboard", ... })` 画清数学/算法/代码映射机制（`data-step` + `data-say`），在 `whitebox` 里把公式项和具体代码实现逐行挂钩；
-- 走完 1 个模块后再推进下一个，绝不一次铺开全部章节。
+- 走完 1 个模块并过微输出关后再推进下一个，绝不一次铺开全部章节。
 
 ## 阶段三：三轮评委模拟答辩（Graded Panel Grilling）
 
@@ -24,4 +24,4 @@
 
 ### 每题点评与自动入账
 - 指出 1–2 个扣分点 + 给自然口语化的 `standard30sScript`（30 秒高分防雷话术）；
-- 凡答卡壳或答偏的题目，在同一次 `open_studio` 的 `mistakes` 中记入 `kind: "defense"`，自动同步到错题闪卡与《答辩防雷手册》。
+- 凡答卡壳或答偏的题目，在同一次 `open_studio` 事务的 `mistakes` 中记入 `kind: "defense"` 并绑定对应 `conceptIds`，自动同步到统一复习队列与《答辩防雷手册》。

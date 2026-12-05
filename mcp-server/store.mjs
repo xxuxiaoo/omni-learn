@@ -1,10 +1,4 @@
-/**
- * Backward-compatible Omni-Learn persistence engine (v1.1 hardened).
- * - Strips UTF-8 BOM cleanly and distinguishes ENOENT from corrupt/locked files (never overwrites corrupt state.json!).
- * - Retries brief Windows EPERM/EBUSY locks during atomic replace and cleans orphan .tmp files.
- * - Reuses registered noteFile per topic & avoids slug collisions (e.g., C++ vs C#).
- * - Preserves 100% compatibility with existing v1 study archives.
- */
+/* Local learning archive and v3 transaction boundary. */
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -16,7 +10,6 @@ import {
   assertValidId,
   assertInside,
   sanitizeSvg,
-  slugifyAscii,
 } from './sanitize.mjs';
 
 export const SRS_INTERVALS = { 0: 0, 1: 1, 2: 2, 3: 3, 4: 7, 5: 14 };
@@ -84,7 +77,7 @@ export function computeRetrievability(card, today) {
   const d = todayIso(today);
   const s = Math.max(0.5, Number(card?.stabilityDays ?? 1));
   const refDate = card?.lastReviewedAt || card?.createdAt || d;
-  const elapsed = daysBetweenIso(refDate, d);
+  const elapsed = daysBetweenIso(String(refDate).slice(0, 10), d);
   return Math.exp(-elapsed / s);
 }
 
@@ -150,9 +143,9 @@ function sleepSync(ms) {
 export function writeFileAtomic(filePath, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, content, 'utf8');
   const retryDelays = [40, 80, 160];
   try {
+    fs.writeFileSync(tmp, content, { encoding: 'utf8', flag: 'wx', flush: true });
     for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
       try {
         fs.renameSync(tmp, filePath);
@@ -186,14 +179,20 @@ function stripBom(text) {
  */
 function readJsonStrict(filePath) {
   let raw;
-  try {
-    raw = fs.readFileSync(filePath, 'utf8');
-  } catch (err) {
-    if (err && err.code === 'ENOENT') return null;
-    throw new Error(`Failed to read ${filePath}: ${err.message}`);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      raw = fs.readFileSync(filePath, 'utf8');
+      break;
+    } catch (err) {
+      if (err.code === 'ENOENT') return null;
+      if (attempt === 3 || !['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) throw new Error(`Failed to read ${filePath}: ${err.message}`);
+      sleepSync(40 * 2 ** attempt);
+    }
   }
   try {
-    return JSON.parse(stripBom(raw));
+    const parsed = JSON.parse(stripBom(raw));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Expected a JSON object');
+    return parsed;
   } catch (err) {
     throw new Error(`Corrupt JSON in ${filePath} (file preserved, refusing overwrite): ${err.message}`);
   }
@@ -272,151 +271,6 @@ export function reconcilePathToOutline(rawPath, fallbackModule, outline) {
     segs[0] = matched || cleaned;
   }
   return segs;
-}
-
-function normalizeState(state, slug) {
-  const s = state && typeof state === 'object' ? { ...state } : {};
-  s.schemaVersion = Number(s.schemaVersion || 1);
-  s.slug = slug;
-  s.title = String(s.title || slug);
-  s.mode = String(s.mode || 'theory');
-  s.goal = String(s.goal || '');
-  s.deadline = String(s.deadline || '');
-  s.sources = Array.isArray(s.sources) ? s.sources : [];
-  s.outline = Array.isArray(s.outline)
-    ? s.outline
-        .map((entry) =>
-          Array.isArray(entry)
-            ? entry.map((x) => String(x || '').trim()).filter(Boolean)
-            : typeof entry === 'string' && entry.trim()
-              ? [entry.trim()]
-              : []
-        )
-        .filter((arr) => arr.length > 0)
-    : [];
-  s.createdAt = String(s.createdAt || todayIso());
-  s.updatedAt = String(s.updatedAt || todayIso());
-  s.topics = Array.isArray(s.topics)
-    ? s.topics
-        .map((t) => {
-          const pathArr = normalizePathSegments(t.path, t.module);
-          return {
-            module: String(t.module || pathArr[0] || '核心模块'),
-            path: pathArr,
-            topic: String(t.topic || '').trim(),
-            level: Math.max(0, Math.min(5, Number(t.level ?? 0))),
-            pendingVerification: Boolean(t.pendingVerification),
-            reviewCount: Number(t.reviewCount ?? 0),
-            lastReviewedAt: String(t.lastReviewedAt || ''),
-            nextReviewAt: String(t.nextReviewAt || todayIso()),
-            notes: String(t.notes || ''),
-            source: String(t.source || ''),
-            noteFile: t.noteFile ? String(t.noteFile) : '',
-            prerequisites: Array.isArray(t.prerequisites) ? t.prerequisites.map(String).filter(Boolean) : [],
-            evidence: Array.isArray(t.evidence) ? t.evidence : [],
-            pageIds: Array.isArray(t.pageIds) ? t.pageIds.map(String).filter(Boolean) : [],
-          };
-        })
-        .filter((t) => t.topic)
-    : [];
-  s.flashcards = Array.isArray(s.flashcards)
-    ? s.flashcards
-        .map((c) => ({
-          id: String(c.id || ''),
-          topic: String(c.topic || ''),
-          front: String(c.front || '').trim(),
-          back: String(c.back || '').trim(),
-          source: String(c.source || ''),
-          stabilityDays: Math.max(0.5, Number(c.stabilityDays ?? 1)),
-          difficulty: Math.max(1.3, Math.min(3.0, Number(c.difficulty ?? 2.0))),
-          reps: Number(c.reps ?? 0),
-          lapses: Number(c.lapses ?? 0),
-          streak: Number(c.streak ?? 0),
-          createdAt: String(c.createdAt || todayIso()),
-          lastReviewedAt: String(c.lastReviewedAt || ''),
-          nextReviewAt: String(c.nextReviewAt || todayIso()),
-        }))
-        .filter((c) => c.front && c.back)
-    : [];
-  s.mistakes = Array.isArray(s.mistakes)
-    ? s.mistakes.map((m) => ({
-        id: String(m.id || ''),
-        topic: String(m.topic || ''),
-        kind: String(m.kind || 'concept'),
-        question: String(m.question || ''),
-        gap: String(m.gap || ''),
-        fix: String(m.fix || ''),
-        source: String(m.source || ''),
-        status: m.status === 'resolved' ? 'resolved' : 'open',
-        isDemo: Boolean(m.isDemo),
-        reviewCount: Number(m.reviewCount ?? 0),
-        stabilityDays: Math.max(0.5, Number(m.stabilityDays ?? 1)),
-        difficulty: Math.max(1.3, Math.min(3.0, Number(m.difficulty ?? 2.0))),
-        reps: Number(m.reps ?? m.reviewCount ?? 0),
-        lapses: Number(m.lapses ?? 0),
-        streak: Number(m.streak ?? 0),
-        createdAt: String(m.createdAt || todayIso()),
-        nextReviewAt: String(m.nextReviewAt || todayIso()),
-        lastReviewedAt: String(m.lastReviewedAt || ''),
-        resolvedAt: String(m.resolvedAt || ''),
-        resolutionNote: String(m.resolutionNote || ''),
-      }))
-    : [];
-  s.logs = Array.isArray(s.logs) ? s.logs : [];
-  s.traceStack = Array.isArray(s.traceStack) ? s.traceStack : [];
-  s.activePageId = String(s.activePageId || '');
-  return s;
-}
-
-export function loadState(home, slug) {
-  const dir = subjectDir(home, slug);
-  const statePath = path.join(dir, 'state.json');
-  const raw = readJsonStrict(statePath);
-  if (raw === null) return null;
-  return normalizeState(raw, assertValidSlug(slug));
-}
-
-export function initSubject(
-  home,
-  { slug, title, mode = 'theory', goal = '', deadline = '', sources = [], outline = [], today }
-) {
-  const clean = assertValidSlug(slug);
-  const dir = subjectDir(home, clean);
-  fs.mkdirSync(dir, { recursive: true });
-  const existing = loadState(home, clean);
-  if (existing) {
-    if (title) existing.title = String(title);
-    if (goal) existing.goal = String(goal);
-    if (mode) existing.mode = String(mode);
-    if (deadline) existing.deadline = String(deadline);
-    if (Array.isArray(outline) && outline.length) existing.outline = outline;
-    saveState(home, clean, existing, today);
-    return existing;
-  }
-  const d = todayIso(today);
-  const state = normalizeState(
-    {
-      schemaVersion: 2,
-      slug: clean,
-      title: title || clean,
-      mode,
-      goal,
-      deadline,
-      sources,
-      outline,
-      createdAt: d,
-      updatedAt: d,
-      topics: [],
-      flashcards: [],
-      mistakes: [],
-      logs: [{ date: d, summary: `Initialized subject '${title || clean}' (${mode}).` }],
-      traceStack: [],
-      activePageId: '',
-    },
-    clean
-  );
-  saveState(home, clean, state, d);
-  return state;
 }
 
 function escapeMdCell(v) {
@@ -539,351 +393,6 @@ export function renderMistakesMd(state) {
   return `${lines.join('\n').trim()}\n`;
 }
 
-export function saveState(home, slug, state, today) {
-  const clean = assertValidSlug(slug);
-  const dir = subjectDir(home, clean);
-  fs.mkdirSync(dir, { recursive: true });
-  const d = todayIso(today);
-  const normalized = normalizeState({ ...state, updatedAt: d }, clean);
-  writeFileAtomic(path.join(dir, 'state.json'), `${JSON.stringify(normalized, null, 2)}\n`);
-  // Regenerate derived Markdown views; surface error cleanly if locked after retries
-  writeFileAtomic(path.join(dir, '00-map.md'), renderMapMd(normalized));
-  writeFileAtomic(path.join(dir, '01-plan.md'), renderPlanMd(normalized, d));
-  writeFileAtomic(path.join(dir, '02-mistakes.md'), renderMistakesMd(normalized));
-  return normalized;
-}
-
-export function upsertTopic(home, slug, input, today) {
-  const state = loadState(home, slug);
-  if (!state) throw new Error(`Subject not found: ${slug}`);
-  const d = todayIso(today);
-  const topicName = String(input.topic || '').trim();
-  if (!topicName) throw new Error('topic is required');
-
-  const level = Math.max(0, Math.min(5, Number(input.level ?? 0)));
-  const interval = SRS_INTERVALS[level] ?? 1;
-  const nextReviewAt = level === 0 ? d : addDaysIso(d, interval);
-
-  let existing = state.topics.find((t) => t.topic === topicName);
-  const requestedPath = parsePathSegments(input.path);
-  const requestedModule = String(input.module || '').trim();
-  const previousPath = existing?.path || [];
-  const rawPath = requestedPath.length
-    ? requestedPath
-    : requestedModule ? [requestedModule, ...previousPath.slice(1)] : previousPath;
-  const pathArr = reconcilePathToOutline(rawPath, requestedModule || existing?.module, state.outline);
-  const evidenceEntry = input.evidence
-    ? {
-        date: d,
-        kind: String(input.evidence.kind || 'lesson'),
-        note: String(input.evidence.note || ''),
-        pageId: String(input.evidence.pageId || ''),
-      }
-    : null;
-
-  if (existing) {
-    existing.path = pathArr;
-    existing.module = pathArr[0];
-    existing.level = level;
-    if (level > 0) {
-      existing.reviewCount = Number(existing.reviewCount || 0) + 1;
-      existing.lastReviewedAt = d;
-    }
-    existing.nextReviewAt = nextReviewAt;
-    if (input.notes) existing.notes = normalizeEscapedNewlines(String(input.notes));
-    if (input.source) existing.source = String(input.source);
-    if (input.noteFile) existing.noteFile = String(input.noteFile);
-    if (Array.isArray(input.prerequisites) && input.prerequisites.length) {
-      const merged = new Set([...(existing.prerequisites || []), ...input.prerequisites.map(String).filter(Boolean)]);
-      existing.prerequisites = [...merged];
-    }
-    if (input.pageId && !existing.pageIds.includes(input.pageId)) {
-      existing.pageIds.push(String(input.pageId));
-    }
-    if (evidenceEntry) {
-      existing.evidence = [...(existing.evidence || []), evidenceEntry].slice(-20);
-    }
-    state.logs.push({
-      date: d,
-      summary: `Topic updated: [${existing.module}] ${topicName} -> ${level}/5 (next ${nextReviewAt})`,
-    });
-  } else {
-    existing = {
-      module: pathArr[0],
-      path: pathArr,
-      topic: topicName,
-      level,
-      reviewCount: level > 0 ? 1 : 0,
-      lastReviewedAt: level > 0 ? d : '',
-      nextReviewAt,
-      notes: normalizeEscapedNewlines(String(input.notes || '')),
-      source: String(input.source || ''),
-      noteFile: String(input.noteFile || ''),
-      prerequisites: Array.isArray(input.prerequisites) ? input.prerequisites.map(String).filter(Boolean) : [],
-      evidence: evidenceEntry ? [evidenceEntry] : [],
-      pageIds: input.pageId ? [String(input.pageId)] : [],
-    };
-    state.topics.push(existing);
-    state.logs.push({
-      date: d,
-      summary: `Topic added: [${existing.module}] ${topicName} -> ${level}/5 (next ${nextReviewAt})`,
-    });
-  }
-  return { state: saveState(home, slug, state, d), topic: existing };
-}
-
-function resolveUniqueNoteRelPath(state, dir, topicName, explicitSlug) {
-  const existingTopic = state.topics.find((t) => t.topic === topicName);
-  const occupiedByOther = (rel) =>
-    state.topics.some((t) => t.topic !== topicName && String(t.noteFile || '').replace(/\\/g, '/') === rel);
-
-  if (explicitSlug) {
-    const clean = assertValidSlug(explicitSlug, 'noteSlug');
-    const rel = `notes/${clean}.md`;
-    if (occupiedByOther(rel)) {
-      throw new Error(`noteSlug "${clean}" is already assigned to another topic`);
-    }
-    return rel;
-  }
-
-  // Reuse existing topic's noteFile if already registered
-  if (existingTopic?.noteFile && !occupiedByOther(existingTopic.noteFile.replace(/\\/g, '/'))) {
-    return existingTopic.noteFile.replace(/\\/g, '/');
-  }
-
-  const base = slugifyAscii(topicName, 'note');
-  let candidateSlug = base;
-  let rel = `notes/${candidateSlug}.md`;
-  const topicHash = crypto.createHash('sha1').update(topicName).digest('hex').slice(0, 6);
-
-  if (occupiedByOther(rel) || fs.existsSync(assertInside(dir, path.join(dir, rel)))) {
-    candidateSlug = `${base.slice(0, 40)}-${topicHash}`;
-    rel = `notes/${candidateSlug}.md`;
-    let n = 2;
-    while (occupiedByOther(rel)) {
-      candidateSlug = `${base.slice(0, 36)}-${topicHash}-${n}`;
-      rel = `notes/${candidateSlug}.md`;
-      n += 1;
-    }
-  }
-  return rel;
-}
-
-export function saveDetailNote(home, slug, input, today) {
-  const state = loadState(home, slug);
-  if (!state) throw new Error(`Subject not found: ${slug}`);
-  const d = todayIso(today);
-  const topicName = String(input.topic || '').trim();
-  if (!topicName) throw new Error('topic is required for saveDetailNote');
-
-  const dir = subjectDir(home, slug);
-  const relPath = resolveUniqueNoteRelPath(state, dir, topicName, input.noteSlug);
-  const absPath = assertInside(dir, path.join(dir, relPath));
-
-  const md = [
-    `# 细节卡片：${topicName}`,
-    '',
-    `- **所属科目**：${state.title} (\`${state.slug}\`)`,
-    `- **更新日期**：\`${d}\``,
-    `- **原著 / 源码出处**：${input.source || '（待补充）'}`,
-    '',
-    '## 一句话本质',
-    '',
-    normalizeEscapedNewlines(input.essence || '（待补充）'),
-    '',
-    '## 精确术语与公式定义',
-    '',
-    normalizeEscapedNewlines(input.definition || '（待补充）'),
-    '',
-    '## 关键推导与运作机制',
-    '',
-    normalizeEscapedNewlines(input.derivation || '（待补充）'),
-    '',
-    '## 易混边界与反例',
-    '',
-    normalizeEscapedNewlines(input.boundary || '（待补充）'),
-    '',
-  ].join('\n');
-
-  writeFileAtomic(absPath, md);
-
-  const existing = state.topics.find((t) => t.topic === topicName);
-  if (existing) {
-    existing.noteFile = relPath;
-    if (input.source && !existing.source) existing.source = String(input.source);
-  } else {
-    const pathArr = reconcilePathToOutline(null, input.module, state.outline);
-    state.topics.push({
-      module: pathArr[0],
-      path: pathArr,
-      topic: topicName,
-      level: 2,
-      reviewCount: 1,
-      lastReviewedAt: d,
-      nextReviewAt: addDaysIso(d, 2),
-      notes: String(input.essence || ''),
-      source: String(input.source || ''),
-      noteFile: relPath,
-      prerequisites: [],
-      evidence: [{ date: d, kind: 'note', note: `沉淀细节卡片 ${relPath}`, pageId: '' }],
-      pageIds: [],
-    });
-  }
-  state.logs.push({ date: d, summary: `Saved detail note card '${relPath}' for '${topicName}'` });
-  saveState(home, slug, state, d);
-  return { relPath, absPath, content: md };
-}
-
-export function listDetailNotes(home, slug) {
-  const dir = subjectDir(home, slug);
-  const notesDir = path.join(dir, 'notes');
-  if (!fs.existsSync(notesDir)) return [];
-  return fs
-    .readdirSync(notesDir)
-    .filter((f) => f.endsWith('.md'))
-    .sort()
-    .map((file) => {
-      const abs = assertInside(notesDir, path.join(notesDir, file));
-      const content = stripBom(fs.readFileSync(abs, 'utf8'));
-      const titleMatch = content.match(/^#\s+细节卡片：(.+)$/m);
-      return {
-        file: `notes/${file}`,
-        slug: file.replace(/\.md$/, ''),
-        topic: titleMatch ? titleMatch[1].trim() : file.replace(/\.md$/, ''),
-        content,
-      };
-    });
-}
-
-export function upsertFlashcard(home, slug, input, today) {
-  const state = loadState(home, slug);
-  if (!state) throw new Error(`Subject not found: ${slug}`);
-  const d = todayIso(today);
-  const front = normalizeEscapedNewlines(String(input.front || '')).trim();
-  const back = normalizeEscapedNewlines(String(input.back || '')).trim();
-  if (!front || !back) throw new Error('Flashcard front and back are required');
-  const topic = String(input.topic || '通用知识点').trim();
-
-  let existing = state.flashcards.find((c) => (input.id && c.id === input.id) || (c.topic === topic && c.front === front));
-  if (existing) {
-    existing.back = back;
-    if (input.source) existing.source = String(input.source);
-  } else {
-    const nextNum =
-      state.flashcards.reduce((max, c) => {
-        const m = String(c.id || '').match(/^F(\d+)$/);
-        return m ? Math.max(max, Number(m[1])) : max;
-      }, 0) + 1;
-    existing = {
-      id: `F${String(nextNum).padStart(3, '0')}`,
-      topic,
-      front,
-      back,
-      source: String(input.source || ''),
-      stabilityDays: 1,
-      difficulty: 2.0,
-      reps: 0,
-      lapses: 0,
-      streak: 0,
-      createdAt: d,
-      lastReviewedAt: '',
-      nextReviewAt: input.dueToday ? d : addDaysIso(d, 1),
-    };
-    state.flashcards.push(existing);
-  }
-  return { state: saveState(home, slug, state, d), card: existing };
-}
-
-export function reviewFlashcard(home, slug, cardId, { outcome = 'good', today } = {}) {
-  const state = loadState(home, slug);
-  if (!state) throw new Error(`Subject not found: ${slug}`);
-  const d = todayIso(today);
-  const card = state.flashcards.find((c) => c.id === cardId);
-  if (!card) throw new Error(`Flashcard not found: ${cardId}`);
-
-  const next = applyForgettingCurve(card, outcome === 'again' ? 'again' : 'good', d);
-  Object.assign(card, next);
-  state.logs.push({
-    date: d,
-    summary: `Reviewed flashcard ${card.id} (${outcome} -> S=${card.stabilityDays}d, next ${card.nextReviewAt})`,
-  });
-  return { state: saveState(home, slug, state, d), card };
-}
-
-export function addMistake(home, slug, input, today) {
-  const state = loadState(home, slug);
-  if (!state) throw new Error(`Subject not found: ${slug}`);
-  const d = todayIso(today);
-  const nextNum =
-    state.mistakes.reduce((max, m) => {
-      const match = String(m.id || '').match(/^M(\d+)$/);
-      return match ? Math.max(max, Number(match[1])) : max;
-    }, 0) + 1;
-  const id = `M${String(nextNum).padStart(3, '0')}`;
-  const mistake = {
-    id,
-    topic: String(input.topic || '未分类'),
-    kind: KIND_LABELS[input.kind] ? input.kind : 'concept',
-    question: normalizeEscapedNewlines(String(input.question || '')).trim(),
-    gap: normalizeEscapedNewlines(String(input.gap || '')).trim(),
-    fix: normalizeEscapedNewlines(String(input.fix || '')).trim(),
-    source: String(input.source || ''),
-    status: 'open',
-    isDemo: Boolean(input.isDemo),
-    reviewCount: 0,
-    stabilityDays: 1,
-    difficulty: 2.2,
-    reps: 0,
-    lapses: 0,
-    streak: 0,
-    createdAt: d,
-    nextReviewAt: addDaysIso(d, 1),
-    lastReviewedAt: '',
-    resolvedAt: '',
-    resolutionNote: '',
-  };
-  state.mistakes.push(mistake);
-  if (!mistake.isDemo) {
-    state.logs.push({ date: d, summary: `Logged mistake ${id} [${mistake.kind}] on '${mistake.topic}'` });
-  }
-  return { state: saveState(home, slug, state, d), mistake };
-}
-
-export function reviewMistake(home, slug, mistakeId, { outcome = 'again', note = '', today } = {}) {
-  const state = loadState(home, slug);
-  if (!state) throw new Error(`Subject not found: ${slug}`);
-  const d = todayIso(today);
-  const m = state.mistakes.find((x) => x.id === mistakeId);
-  if (!m) throw new Error(`Mistake not found: ${mistakeId}`);
-
-  m.reviewCount = Number(m.reviewCount || 0) + 1;
-  m.lastReviewedAt = d;
-  if (outcome === 'resolved') {
-    m.status = 'resolved';
-    m.resolvedAt = d;
-    m.resolutionNote = String(note || m.fix);
-    state.logs.push({ date: d, summary: `Resolved mistake ${m.id} on '${m.topic}'` });
-  } else {
-    const next = applyForgettingCurve(m, outcome === 'good' ? 'good' : 'again', d);
-    Object.assign(m, next);
-    if (outcome === 'good' && m.streak >= 3) {
-      m.status = 'resolved';
-      m.resolvedAt = d;
-      m.resolutionNote = String(note || '连续 3 轮记牢自动攻克');
-      state.logs.push({ date: d, summary: `Auto-resolved mistake ${m.id} after 3-streak mastery` });
-    } else {
-      m.status = 'open';
-      state.logs.push({
-        date: d,
-        summary: `Reviewed mistake ${m.id} (${outcome} -> S=${m.stabilityDays}d, next ${m.nextReviewAt})`,
-      });
-    }
-  }
-  return { state: saveState(home, slug, state, d), mistake: m };
-}
-
-// ---------- Pages ----------
-
 function pagesDir(home, slug) {
   const dir = subjectDir(home, slug);
   return assertInside(dir, path.join(dir, 'pages'));
@@ -893,14 +402,7 @@ export function generateId(prefix = 'p') {
   return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
 }
 
-export function savePage(home, slug, input, today) {
-  const state = loadState(home, slug) || initSubject(home, { slug, today });
-  const d = todayIso(today);
-  const id = input.id ? assertValidId(input.id, 'pageId') : generateId('pg');
-  const pDir = pagesDir(home, slug);
-  const filePath = assertInside(pDir, path.join(pDir, `${id}.json`));
-  const existing = readJsonTolerant(filePath);
-
+function buildPage(slug, input, d, id, existing, timestamp) {
   const sanitizedSvg = input.svg !== undefined ? sanitizeSvg(input.svg) : existing?.svg || '';
   const retellObj =
     input.retell && typeof input.retell === 'object'
@@ -989,7 +491,6 @@ export function savePage(home, slug, input, today) {
           brief: normalizeEscapedNewlines(String(pt?.brief || '')).trim(),
         }))
         .filter((pt) => pt.term && pt.brief)
-        .slice(0, 6)
     : existing?.prereqTerms || [];
 
   const contrastTableObj =
@@ -1066,9 +567,9 @@ export function savePage(home, slug, input, today) {
     kind: ['whiteboard', 'reading', 'retell_diff', 'quiz', 'defense', 'roadmap'].includes(input.kind)
       ? input.kind
       : existing?.kind || 'whiteboard',
-    createdAt: existing?.createdAt || new Date().toISOString(),
+    createdAt: existing?.createdAt || timestamp,
     createdDate: existing?.createdDate || d,
-    updatedAt: new Date().toISOString(),
+    updatedAt: timestamp,
     parentPageId,
     anchor: input.anchor !== undefined ? input.anchor : existing?.anchor || null,
     colorTag: input.colorTag !== undefined ? String(input.colorTag || 'none') : existing?.colorTag || 'none',
@@ -1089,166 +590,14 @@ export function savePage(home, slug, input, today) {
     quiz: quizObj,
     defense: defenseObj,
     blackboxTerms: Array.isArray(input.blackboxTerms)
-      ? input.blackboxTerms.slice(0, 5)
+      ? input.blackboxTerms
       : existing?.blackboxTerms || [],
     nextRecommendation:
       input.nextRecommendation !== undefined ? input.nextRecommendation : existing?.nextRecommendation || null,
     marginNotes: Array.isArray(existing?.marginNotes) ? existing.marginNotes : [],
   };
 
-  writeFileAtomic(filePath, `${JSON.stringify(page, null, 2)}\n`);
-
-  // Auto-collect diagrams into the review library (zero manual bookmarking required!)
-  const autoSvg = page.retell?.correctedSvg || page.svg || '';
-  if (autoSvg) {
-    saveMentalModel(
-      home,
-      slug,
-      {
-        title: page.retell?.modelName || page.title,
-        topic: page.topic || page.title,
-        summary: page.retell?.verdict || page.summary || '',
-        svg: autoSvg,
-        sourcePageId: page.id,
-      },
-      d
-    );
-  }
-
-  state.activePageId = id;
-  if (normalizedStack.length) {
-    state.traceStack = normalizedStack;
-  }
-  state.logs.push({ date: d, summary: `Published ${page.kind} page '${page.title}' (${id})` });
-  saveState(home, slug, state, d);
   return page;
-}
-
-export function getPage(home, slug, pageId) {
-  const id = assertValidId(pageId, 'pageId');
-  const filePath = assertInside(pagesDir(home, slug), path.join(pagesDir(home, slug), `${id}.json`));
-  return readJsonTolerant(filePath, null);
-}
-
-export function listPages(home, slug) {
-  const dir = pagesDir(home, slug);
-  if (!fs.existsSync(dir)) return [];
-  const pages = [];
-  for (const file of fs.readdirSync(dir)) {
-    if (!file.endsWith('.json')) continue;
-    const p = readJsonTolerant(path.join(dir, file));
-    if (p && p.id) {
-      pages.push({
-        id: p.id,
-        title: p.title,
-        topic: p.topic || p.title,
-        kind: p.kind,
-        parentPageId: p.parentPageId || '',
-        colorTag: p.colorTag || 'none',
-        createdAt: p.createdAt,
-        createdDate: p.createdDate || String(p.createdAt || '').slice(0, 10),
-        updatedAt: p.updatedAt,
-        marginNoteCount: Array.isArray(p.marginNotes) ? p.marginNotes.length : 0,
-        stackDepth: Array.isArray(p.stack) ? p.stack.length : 0,
-        hasSvg: Boolean(p.svg || p.retell?.correctedSvg),
-      });
-    }
-  }
-  pages.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
-  return pages;
-}
-
-export function addMarginNote(home, slug, targetPageId, noteInput, today) {
-  const page = getPage(home, slug, targetPageId);
-  if (!page) throw new Error(`Target page not found: ${targetPageId}`);
-  const note = {
-    id: noteInput.id ? assertValidId(noteInput.id, 'noteId') : generateId('mn'),
-    anchorText: String(noteInput.anchorText || noteInput.term || '').trim(),
-    anchorBlockId: String(noteInput.anchorBlockId || '').trim(),
-    anchorOccurrence: Number.isInteger(noteInput.anchorOccurrence) && noteInput.anchorOccurrence >= 0
-      ? noteInput.anchorOccurrence
-      : 0,
-    term: String(noteInput.term || noteInput.anchorText || '').trim(),
-    question: normalizeEscapedNewlines(String(noteInput.question || '')).trim(),
-    explanation: normalizeEscapedNewlines(String(noteInput.explanation || '')).trim(),
-    prereqs: Array.isArray(noteInput.prereqs) ? noteInput.prereqs.map(String) : [],
-    miniSvg: sanitizeSvg(noteInput.miniSvg || ''),
-    createdAt: new Date().toISOString(),
-    expandedPageId: '',
-  };
-  page.marginNotes = [...(page.marginNotes || []), note];
-  page.updatedAt = new Date().toISOString();
-  const filePath = assertInside(pagesDir(home, slug), path.join(pagesDir(home, slug), `${page.id}.json`));
-  writeFileAtomic(filePath, `${JSON.stringify(page, null, 2)}\n`);
-
-  const state = loadState(home, slug);
-  if (state) {
-    state.logs.push({
-      date: todayIso(today),
-      summary: `Added margin note '${note.term || note.anchorText.slice(0, 24)}' on page '${page.title}'`,
-    });
-    saveState(home, slug, state, today);
-  }
-  return { page, note };
-}
-
-export function expandMarginNoteToPage(home, slug, targetPageId, noteId, today) {
-  const parent = getPage(home, slug, targetPageId);
-  if (!parent) throw new Error(`Parent page not found: ${targetPageId}`);
-  const note = (parent.marginNotes || []).find((n) => n.id === noteId);
-  if (!note) throw new Error(`Margin note not found: ${noteId}`);
-
-  if (note.expandedPageId) {
-    const existingChild = getPage(home, slug, note.expandedPageId);
-    if (existingChild) return { page: existingChild, parentPage: parent };
-  }
-
-  const baseStack =
-    Array.isArray(parent.stack) && parent.stack.length
-      ? parent.stack.map((s, idx, arr) => ({
-          ...s,
-          pageId: s.pageId || (idx === arr.length - 1 ? parent.id : ''),
-        }))
-      : [{ topic: parent.topic || parent.title, level: '主线', pageId: parent.id }];
-
-  const childStack = [
-    ...baseStack,
-    { topic: note.term || note.anchorText || '深挖前置', level: `L-${baseStack.length}`, pageId: '' },
-  ];
-
-  const child = savePage(
-    home,
-    slug,
-    {
-      title: `深挖：${note.term || note.anchorText.slice(0, 24)}`,
-      topic: note.term || note.anchorText,
-      kind: 'whiteboard',
-      parentPageId: parent.id,
-      anchor: { pageId: parent.id, noteId: note.id, text: note.anchorText },
-      stack: childStack,
-      summary: note.explanation,
-      whitebox: {
-        premises: note.prereqs || [],
-        derivation: note.explanation,
-        counterExample: note.question ? `回应追问：${note.question}` : '',
-      },
-      svg: note.miniSvg || '',
-      blackboxTerms: (note.prereqs || []).slice(0, 3).map((p) => ({
-        term: p,
-        brief: '点击可继续白盒下钻这个更底层前置',
-      })),
-    },
-    today
-  );
-
-  note.expandedPageId = child.id;
-  parent.updatedAt = new Date().toISOString();
-  writeFileAtomic(
-    assertInside(pagesDir(home, slug), path.join(pagesDir(home, slug), `${parent.id}.json`)),
-    `${JSON.stringify(parent, null, 2)}\n`
-  );
-
-  return { page: child, parentPage: parent };
 }
 
 export function hydrateRoadmapPage(page, state) {
@@ -1281,356 +630,6 @@ export function hydrateRoadmapPage(page, state) {
   };
 }
 
-export function updatePageMicroCheck(
-  home,
-  slug,
-  pageId,
-  { status = 'passed', learnerAnswer, feedback } = {},
-  today
-) {
-  const page = getPage(home, slug, pageId);
-  if (!page) throw new Error(`Page not found: ${pageId}`);
-  const d = todayIso(today);
-  const cleanStatus = ['pending', 'passed', 'deferred'].includes(status) ? status : 'passed';
-  const prev = page.microCheck || {
-    mode: 'explain',
-    prompt: '',
-    contextText: '',
-    hint: '',
-    rubric: '',
-    status: 'pending',
-    learnerAnswer: '',
-    feedback: '',
-    completedAt: '',
-  };
-  page.microCheck = {
-    ...prev,
-    status: cleanStatus,
-    learnerAnswer:
-      learnerAnswer !== undefined ? normalizeEscapedNewlines(String(learnerAnswer || '')).trim() : prev.learnerAnswer,
-    feedback: feedback !== undefined ? normalizeEscapedNewlines(String(feedback || '')).trim() : prev.feedback,
-    completedAt: cleanStatus === 'pending' ? '' : new Date().toISOString(),
-  };
-  page.updatedAt = new Date().toISOString();
-  writeFileAtomic(
-    assertInside(pagesDir(home, slug), path.join(pagesDir(home, slug), `${page.id}.json`)),
-    `${JSON.stringify(page, null, 2)}\n`
-  );
-
-  const state = loadState(home, slug);
-  if (state && page.topic) {
-    const cleanTopic = page.topic.trim().toLowerCase();
-    const matched = state.topics.find((t) => t.topic.toLowerCase() === cleanTopic);
-    if (matched) {
-      if (cleanStatus === 'deferred') {
-        matched.pendingVerification = true;
-      } else if (cleanStatus === 'passed') {
-        matched.pendingVerification = false;
-      }
-      state.logs.push({
-        date: d,
-        summary: `Micro-check on '${page.topic}' marked ${cleanStatus}`,
-      });
-      saveState(home, slug, state, d);
-    }
-  }
-  return page;
-}
-
-export function getWarmupPack(home, slug, { currentTopic = '', maxCards = 3, today } = {}) {
-  const d = todayIso(today);
-  const limit = Math.max(1, Math.min(6, Number(maxCards) || 3));
-  const dailyGoal = 3;
-  const state = slug ? loadState(home, slug) : null;
-  if (!state) {
-    return { cards: [], totalDue: 0, dailyGoal, reviewedToday: 0, dailyCompleted: false };
-  }
-
-  const allFlashcards = Array.isArray(state.flashcards) ? state.flashcards : [];
-  const allOpenMistakes = (state.mistakes || []).filter((m) => m.status === 'open' && !m.isDemo);
-
-  const reviewedToday =
-    allFlashcards.filter((c) => c.lastReviewedAt === d).length +
-    (state.mistakes || []).filter((m) => !m.isDemo && m.lastReviewedAt === d).length;
-
-  const currentTopicObj = currentTopic
-    ? (state.topics || []).find((t) => t.topic.toLowerCase() === String(currentTopic).trim().toLowerCase())
-    : null;
-  const relatedNames = new Set();
-  if (currentTopic) relatedNames.add(String(currentTopic).trim().toLowerCase());
-  if (currentTopicObj) {
-    for (const pr of currentTopicObj.prerequisites || []) relatedNames.add(String(pr).trim().toLowerCase());
-    const topBranch = currentTopicObj.path?.[0] || currentTopicObj.module || '';
-    if (topBranch) {
-      for (const t of state.topics || []) {
-        if ((t.path?.[0] || t.module) === topBranch) relatedNames.add(t.topic.toLowerCase());
-      }
-    }
-  }
-
-  const isRelated = (topicName) => {
-    const clean = String(topicName || '').trim().toLowerCase();
-    if (!clean || !relatedNames.size) return false;
-    if (relatedNames.has(clean)) return true;
-    for (const r of relatedNames) {
-      if (clean.includes(r) || r.includes(clean)) return true;
-    }
-    return false;
-  };
-
-  const dueFlashcards = allFlashcards
-    .filter((c) => !c.nextReviewAt || c.nextReviewAt <= d)
-    .map((c) => ({
-      kind: 'flashcard',
-      id: c.id,
-      topic: c.topic,
-      front: c.front,
-      back: c.back,
-      source: c.source || '',
-      retrievability: computeRetrievability(c, d),
-      nextReviewAt: c.nextReviewAt || d,
-      stabilityDays: Number(c.stabilityDays || 1),
-      relatedToCurrent: isRelated(c.topic),
-    }))
-    .sort((a, b) => a.retrievability - b.retrievability);
-
-  const dueMistakes = allOpenMistakes
-    .filter((m) => !m.nextReviewAt || m.nextReviewAt <= d)
-    .map((m) => ({
-      kind: 'mistake',
-      id: m.id,
-      topic: m.topic,
-      front: m.question || `请复盘「${m.topic}」里的关键机制与易错点`,
-      back: m.fix,
-      gap: m.gap,
-      source: m.source || '',
-      retrievability: computeRetrievability(m, d),
-      nextReviewAt: m.nextReviewAt || d,
-      stabilityDays: Number(m.stabilityDays || 1),
-      relatedToCurrent: isRelated(m.topic),
-    }))
-    .sort((a, b) => a.retrievability - b.retrievability);
-
-  const totalDue = dueFlashcards.length + dueMistakes.length;
-  const picked = [];
-  const used = new Set();
-
-  const tryPick = (item) => {
-    if (!item || picked.length >= limit) return false;
-    const key = `${item.kind}:${item.id}`;
-    if (used.has(key)) return false;
-    used.add(key);
-    picked.push(item);
-    return true;
-  };
-
-  // Priority 1: up to 1-2 due flashcards related to current topic/branch (interleaving!)
-  const relCards = dueFlashcards.filter((c) => c.relatedToCurrent);
-  for (const c of relCards.slice(0, Math.min(2, limit))) tryPick(c);
-
-  // Priority 2: 1 most-urgent real mistake card
-  if (dueMistakes.length > 0 && picked.length < limit) {
-    const relMistake = dueMistakes.find((m) => m.relatedToCurrent) || dueMistakes[0];
-    tryPick(relMistake);
-  }
-
-  // Priority 3: fill remaining slots by lowest retrievability (most urgent to reinforce)
-  const rest = [...dueFlashcards, ...dueMistakes].sort((a, b) => a.retrievability - b.retrievability);
-  for (const item of rest) {
-    if (picked.length >= limit) break;
-    tryPick(item);
-  }
-
-  return {
-    cards: picked,
-    totalDue,
-    dailyGoal,
-    reviewedToday,
-    dailyCompleted: reviewedToday >= dailyGoal,
-  };
-}
-
-let inMemoryRevCounter = 0;
-
-export function bumpWorkspaceRevision() {
-  inMemoryRevCounter += 1;
-  return inMemoryRevCounter;
-}
-
-/**
- * Ultra-lightweight (<3ms, <300 bytes, 0 LLM tokens) disk + memory sync fingerprint
- * so already-open Aux Pane refreshes immediately whenever open_studio writes new pages or notes.
- */
-export function getWorkspaceRevision(home, requestedSlug, today) {
-  const d = todayIso(today);
-  const subjects = listSubjects(home, d);
-  const activeSlug =
-    (requestedSlug && SLUG_RE.test(requestedSlug) && subjects.some((s) => s.slug === requestedSlug)
-      ? requestedSlug
-      : '') || (subjects[0]?.slug ?? '');
-
-  if (!activeSlug) {
-    return {
-      revision: `empty-${inMemoryRevCounter}`,
-      activeSlug: '',
-      activePageId: '',
-      activePageTitle: '',
-      activePageKind: '',
-      pageCount: 0,
-      latestNoteId: '',
-      latestNotePageId: '',
-      latestNoteCount: 0,
-      updatedAt: '',
-    };
-  }
-
-  const dir = subjectDir(home, activeSlug);
-  const statePath = path.join(dir, 'state.json');
-  let stateMtime = 0;
-  try {
-    stateMtime = Math.round(fs.statSync(statePath).mtimeMs);
-  } catch {
-    stateMtime = 0;
-  }
-
-  const state = loadState(home, activeSlug);
-  const pDir = pagesDir(home, activeSlug);
-  let pageCount = 0;
-  let maxPageMtime = 0;
-  let latestUpdatedPageId = '';
-  if (fs.existsSync(pDir)) {
-    for (const file of fs.readdirSync(pDir)) {
-      if (!file.endsWith('.json')) continue;
-      pageCount += 1;
-      try {
-        const mt = Math.round(fs.statSync(path.join(pDir, file)).mtimeMs);
-        if (mt >= maxPageMtime) {
-          maxPageMtime = mt;
-          latestUpdatedPageId = file.slice(0, -5);
-        }
-      } catch {
-        // ignore transient file stat error
-      }
-    }
-  }
-
-  const activePageId = state?.activePageId || latestUpdatedPageId || '';
-  const activePage = activePageId ? getPage(home, activeSlug, activePageId) : null;
-  const inspectedPage =
-    latestUpdatedPageId && latestUpdatedPageId !== activePageId
-      ? getPage(home, activeSlug, latestUpdatedPageId)
-      : activePage;
-
-  const notesArr = Array.isArray(inspectedPage?.marginNotes) ? inspectedPage.marginNotes : [];
-  const latestNote = notesArr.length ? notesArr[notesArr.length - 1] : null;
-  const microStatus = activePage?.microCheck?.status || '';
-  const fingerprint = `${activeSlug}|${stateMtime}|${pageCount}|${maxPageMtime}|${activePageId}|${latestNote?.id || ''}|${notesArr.length}|${microStatus}|${inMemoryRevCounter}`;
-
-  return {
-    revision: fingerprint,
-    activeSlug,
-    activePageId,
-    activePageTitle: activePage?.title || '',
-    activePageKind: activePage?.kind || '',
-    pageCount,
-    latestNoteId: latestNote?.id || '',
-    latestNotePageId: latestNote ? inspectedPage?.id || '' : '',
-    latestNoteCount: notesArr.length,
-    updatedAt: activePage?.updatedAt || state?.updatedAt || '',
-  };
-}
-
-export function setPageColorTag(home, slug, pageId, colorTag) {
-  const allowed = new Set(['none', 'red', 'yellow', 'green', 'blue']);
-  const cleanTag = allowed.has(colorTag) ? colorTag : 'none';
-  const page = getPage(home, slug, pageId);
-  if (!page) throw new Error(`Page not found: ${pageId}`);
-  page.colorTag = cleanTag;
-  page.updatedAt = new Date().toISOString();
-  writeFileAtomic(
-    assertInside(pagesDir(home, slug), path.join(pagesDir(home, slug), `${page.id}.json`)),
-    `${JSON.stringify(page, null, 2)}\n`
-  );
-  return page;
-}
-
-// ---------- Mental Models Gallery ----------
-
-export function listModels(home, slug) {
-  const file = assertInside(subjectDir(home, slug), path.join(subjectDir(home, slug), 'models.json'));
-  const data = readJsonTolerant(file, []);
-  const saved = Array.isArray(data) ? [...data] : [];
-  const seenPages = new Set(saved.map((m) => m.sourcePageId).filter(Boolean));
-  // Seamlessly include diagrams from existing visual pages (even created before v1.2 auto-collect)
-  const pageRefs = listPages(home, slug);
-  for (let i = pageRefs.length - 1; i >= 0; i--) {
-    const ref = pageRefs[i];
-    if (!ref.hasSvg || seenPages.has(ref.id)) continue;
-    const p = getPage(home, slug, ref.id);
-    const svg = p?.retell?.correctedSvg || p?.svg || '';
-    if (!svg) continue;
-    seenPages.add(ref.id);
-    saved.push({
-      id: `auto_${ref.id}`,
-      slug,
-      title: p.retell?.modelName || p.title,
-      topic: p.topic || p.title,
-      summary: p.retell?.verdict || p.summary || '',
-      svg,
-      sourcePageId: p.id,
-      tags: [],
-      createdAt: p.createdDate || String(p.createdAt || '').slice(0, 10),
-    });
-  }
-  return saved;
-}
-
-export function listAllModels(home, today) {
-  const subjects = listSubjects(home, today);
-  const all = [];
-  for (const s of subjects) {
-    for (const m of listModels(home, s.slug)) {
-      all.push({ ...m, subjectTitle: s.title });
-    }
-  }
-  return all;
-}
-
-export function saveMentalModel(home, slug, input, today) {
-  const dir = subjectDir(home, slug);
-  const file = assertInside(dir, path.join(dir, 'models.json'));
-  const models = listModels(home, slug);
-  const id = input.id ? assertValidId(input.id, 'modelId') : generateId('mm');
-  const svg = sanitizeSvg(input.svg || '');
-  const entry = {
-    id,
-    slug,
-    title: String(input.title || '思维模型').trim(),
-    topic: String(input.topic || input.title || '').trim(),
-    summary: String(input.summary || '').trim(),
-    svg,
-    sourcePageId: String(input.sourcePageId || ''),
-    tags: Array.isArray(input.tags) ? input.tags.map(String).slice(0, 6) : [],
-    createdAt: todayIso(today),
-  };
-  const idx = models.findIndex((m) => m.id === id || (entry.sourcePageId && m.sourcePageId === entry.sourcePageId));
-  if (idx >= 0) models[idx] = { ...models[idx], ...entry, id: models[idx].id };
-  else models.unshift(entry);
-  writeFileAtomic(file, `${JSON.stringify(models, null, 2)}\n`);
-
-  if (entry.sourcePageId) {
-    const page = getPage(home, slug, entry.sourcePageId);
-    if (page && page.retell) {
-      page.retell.savedModelId = idx >= 0 ? models[idx].id : id;
-      writeFileAtomic(
-        assertInside(pagesDir(home, slug), path.join(pagesDir(home, slug), `${page.id}.json`)),
-        `${JSON.stringify(page, null, 2)}\n`
-      );
-    }
-  }
-  return idx >= 0 ? models[idx] : entry;
-}
-
 export function readProfile(home, slug) {
   const dir = subjectDir(home, slug);
   const p = path.join(dir, 'profile.md');
@@ -1638,105 +637,1356 @@ export function readProfile(home, slug) {
   return stripBom(fs.readFileSync(p, 'utf8'));
 }
 
-export function listSubjects(home, today) {
-  const d = todayIso(today);
-  if (!fs.existsSync(home)) return [];
-  const entries = fs.readdirSync(home, { withFileTypes: true });
-  const results = [];
-  for (const ent of entries) {
-    if (!ent.isDirectory() || ent.name.startsWith('.') || !SLUG_RE.test(ent.name)) continue;
-    let state = null;
-    try {
-      state = loadState(home, ent.name);
-    } catch {
-      continue;
-    }
-    if (!state) continue;
-    const topics = state.topics || [];
-    const avg = topics.length ? Number((topics.reduce((a, b) => a + b.level, 0) / topics.length).toFixed(2)) : 0;
-    const dueCount = topics.filter((t) => t.level === 0 || (t.nextReviewAt && t.nextReviewAt <= d)).length;
-    const openMistakes = (state.mistakes || []).filter((m) => m.status === 'open' && !m.isDemo).length;
-    const pages = listPages(home, ent.name);
-    const models = listModels(home, ent.name);
-    results.push({
-      slug: state.slug,
-      title: state.title,
-      mode: state.mode,
-      goal: state.goal,
-      updatedAt: state.updatedAt,
-      topicCount: topics.length,
-      avgMastery: avg,
-      dueCount,
-      openMistakes,
-      pageCount: pages.length,
-      modelCount: models.length,
-      hasProfile: fs.existsSync(path.join(home, ent.name, 'profile.md')),
-    });
+
+const STATUSES = new Set(['unlearned', 'shallow', 'review', 'solid']);
+const PAGE_KINDS = new Set(['whiteboard', 'reading', 'retell_diff', 'quiz', 'defense']);
+const SCHEDULER = 'omni-exponential-v1';
+const legacyPageInput = Symbol('Legacy browser fixture page');
+const text = (value) => String(value ?? '').trim();
+const values = (record) => Object.values(record || {});
+const unique = (items) => [...new Set(items)];
+const dictionary = () => Object.create(null);
+const requiredEdge = (edge) => edge.kind === 'required' && edge.status === 'active';
+const activeEdge = (edge) => edge.kind !== 'candidate' && edge.status === 'active';
+const hash = (value) => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const nameKey = (name) => text(name).normalize('NFC').replace(/\s+/gu, ' ');
+const day = (value) => text(value).slice(0, 10);
+
+function validatedDate(value, label) {
+  const date = text(value);
+  const parsed = new Date(`${date}T00:00:00Z`);
+  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) {
+    throw new Error(`${label} must be a valid YYYY-MM-DD date`);
   }
-  results.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
-  return results;
+  return date;
 }
 
-/**
- * Returns a clean workspace snapshot WITHOUT duplicating heavy cross-subject SVG models
- * (models gallery is fetched on demand via app_list_models, staying far below 1 MiB!).
- */
-export function getFullWorkspaceSnapshot(home, requestedSlug, today, { includeModels = false } = {}) {
-  const d = todayIso(today);
-  const subjects = listSubjects(home, d);
-  let activeSlug = '';
-  if (requestedSlug && SLUG_RE.test(requestedSlug) && subjects.some((s) => s.slug === requestedSlug)) {
-    activeSlug = requestedSlug;
-  } else if (subjects.length > 0) {
-    activeSlug = subjects[0].slug;
-  }
+function recordKey(value, label) {
+  const id = assertValidId(value, label);
+  if (Object.hasOwn(Object.prototype, id) || id === 'prototype') throw new Error(`Reserved ${label}: ${id}`);
+  return id;
+}
 
-  if (!activeSlug) {
-    return {
-      home,
-      today: d,
-      subjects: [],
-      activeSlug: '',
-      subject: null,
-      pages: [],
-      activePage: null,
-      modelsCount: 0,
-      models: [],
-      detailNotes: [],
-      hasProfile: false,
-    };
-  }
-
-  const state = loadState(home, activeSlug);
-  const pages = listPages(home, activeSlug);
-  const activePageId =
-    (state.activePageId && pages.some((p) => p.id === state.activePageId) ? state.activePageId : '') ||
-    (pages.length ? pages[pages.length - 1].id : '');
-  const rawActivePage = activePageId ? getPage(home, activeSlug, activePageId) : null;
-  const activePage = rawActivePage ? hydrateRoadmapPage(rawActivePage, state) : null;
-  const models = includeModels ? listModels(home, activeSlug) : [];
-  const modelsCount = listModels(home, activeSlug).length;
-  const detailNotes = listDetailNotes(home, activeSlug);
-  const warmupPack = getWarmupPack(home, activeSlug, {
-    currentTopic: activePage?.topic || '',
-    maxCards: 3,
-    today: d,
-  });
-  const rev = getWorkspaceRevision(home, activeSlug, d);
-
+function newLearningRecord() {
   return {
-    home,
-    today: d,
-    revision: rev.revision,
-    subjects,
-    activeSlug,
-    subject: state,
-    pages,
-    activePage,
-    warmupPack,
-    modelsCount,
-    models,
-    detailNotes,
-    hasProfile: fs.existsSync(path.join(home, activeSlug, 'profile.md')),
+    exposure: { firstSeenAt: '', lastStudiedAt: '', pageIds: [], quickExplainCount: 0 },
+    mastery: { level: 0, verifiedLevel: 0, pendingVerification: false, pendingReason: '', attempts: [] },
+    calibration: null,
+    memory: { lastRecallAt: '', nextCheckAt: '', stabilityDays: 1, difficulty: 2, reps: 0, lapses: 0, streak: 0, schedulerVersion: SCHEDULER },
   };
+}
+
+function newState(slug, init, today) {
+  return {
+    schemaVersion: 3, revision: 0, slug, title: text(init.title) || slug,
+    mode: init.mode || 'theory', goal: init.goal || '', deadline: init.deadline || '',
+    outline: init.outline || [], sources: init.sources || [], createdAt: today, updatedAt: today,
+    concepts: dictionary(), conceptRedirects: dictionary(), learningRecords: dictionary(),
+    dependencyGraphs: dictionary(), activeGraphId: '', activePageId: '', traceStack: [],
+    pageIndex: dictionary(), noteIndex: dictionary(), flashcards: [], mistakes: [],
+    reviewEvents: [], logs: [], operations: dictionary(),
+  };
+}
+
+export function canonicalConceptId(state, id) {
+  const seen = new Set();
+  while (Object.hasOwn(state.conceptRedirects || {}, id)) {
+    if (seen.has(id)) throw new Error(`Concept redirect cycle: ${[...seen, id].join(' -> ')}`);
+    seen.add(id);
+    id = state.conceptRedirects[id];
+  }
+  return Object.hasOwn(state.concepts || {}, id) ? id : '';
+}
+
+function matchingConcepts(state, name) {
+  const key = nameKey(name);
+  return key ? values(state.concepts).filter((concept) =>
+    nameKey(concept.name) === key || concept.aliases.some((alias) => nameKey(alias) === key)) : [];
+}
+
+export function resolveConceptId(state, name) {
+  const matches = matchingConcepts(state, name);
+  return matches.length === 1 ? matches[0].id : '';
+}
+
+function putConcept(state, input, today) {
+  const name = nameKey(input.name ?? input.topic);
+  const explicit = input.id || input.conceptId;
+  if (!name && !explicit) throw new Error('Concept name or conceptId is required');
+  const matches = matchingConcepts(state, name);
+  if (!explicit && matches.length > 1) throw new Error(`Ambiguous concept name: ${name}. Supply conceptId.`);
+  const id = explicit ? canonicalConceptId(state, explicit) || recordKey(explicit, 'conceptId')
+    : matches[0]?.id || generateId('c');
+  const old = state.concepts[id];
+  if (!old && !name) throw new Error(`Unknown concept: ${id}`);
+  const canonicalName = old && (!explicit || !name || old.aliases.includes(name)) ? old.name : name;
+  const concept = {
+    id, name: canonicalName,
+    aliases: unique([...(old?.aliases || []), ...(input.aliases || []), ...(old && name && name !== old.name ? [old.name] : [])]
+      .map(nameKey).filter((alias) => alias && alias !== canonicalName)),
+    categories: input.categories ?? old?.categories ?? [],
+    summary: text(input.summary ?? input.notes ?? old?.summary),
+    learningObjective: text(input.learningObjective ?? old?.learningObjective),
+    source: text(input.source ?? old?.source), createdAt: old?.createdAt || today, updatedAt: today,
+  };
+  state.concepts[id] = concept;
+  state.learningRecords[id] ??= newLearningRecord();
+  return id;
+}
+
+function readLegacyPages(dir) {
+  const folder = path.join(dir, 'pages');
+  if (!fs.existsSync(folder)) return [];
+  return fs.readdirSync(folder, { withFileTypes: true }).filter((file) => file.isFile() && file.name.endsWith('.json') && !file.name.endsWith('.v3.json'))
+    .map((file) => ({ file: `pages/${file.name}`, page: readJsonTolerant(path.join(folder, file.name)) }))
+    .filter(({ page }) => page?.id && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(page.id));
+}
+
+export function migrateStateToV3(rawState, { home, slug = rawState?.slug, today } = {}) {
+  const clean = assertValidSlug(slug);
+  if (!rawState || typeof rawState !== 'object' || Array.isArray(rawState)) throw new Error('Invalid study archive');
+  const version = Number(rawState.schemaVersion || 1);
+  if (version === 3) {
+    for (const field of ['concepts', 'learningRecords', 'dependencyGraphs', 'pageIndex', 'operations']) {
+      const value = rawState[field];
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Corrupt v3 archive: ${field}`);
+    }
+    if (!Number.isSafeInteger(rawState.revision) || rawState.revision < 0) throw new Error('Corrupt v3 archive: revision');
+    return { ...rawState, slug: clean };
+  }
+  if (version !== 1 && version !== 2) throw new Error(`Unsupported archive schemaVersion: ${version}`);
+  const date = todayIso(today);
+  const state = newState(clean, rawState, date);
+  state.createdAt = rawState.createdAt || date;
+  state.updatedAt = rawState.updatedAt || state.createdAt;
+  state.legacyArchive = structuredClone(rawState);
+  state.traceStack = rawState.traceStack || [];
+  state.activePageId = rawState.activePageId || '';
+  state.logs = [...(rawState.logs || [])];
+  const legacyByName = new Map();
+  for (const old of rawState.topics || []) {
+    if (!nameKey(old.topic)) continue;
+    const id = `c_${hash([clean, old.topic, old.path || old.module, state.legacyTopicIds?.length || 0]).slice(0, 20)}`;
+    (state.legacyTopicIds ??= []).push(id);
+    putConcept(state, { ...old, id, name: old.topic, categories: [normalizePathSegments(old.path, old.module)] }, old.lastReviewedAt || state.createdAt);
+    const ids = legacyByName.get(nameKey(old.topic)) || [];
+    ids.push(id);
+    legacyByName.set(nameKey(old.topic), ids);
+    const record = state.learningRecords[id];
+    const level = Math.max(0, Math.min(5, Number(old.level) || 0));
+    record.mastery.level = level;
+    const assessed = (old.evidence || []).some((item) => ['retell', 'quiz', 'assessment', 'transfer', 'defense'].includes(item.kind) &&
+      !item.isDemo && !item.assisted && item.status !== 'failed');
+    record.mastery.verifiedLevel = assessed && !old.pendingVerification ? level : 0;
+    record.mastery.pendingVerification = Boolean(old.pendingVerification);
+    record.mastery.pendingReason = old.pendingVerification ? 'legacy_deferred' : '';
+    record.mastery.attempts = (old.evidence || []).map((event) => ({ ...event, legacy: true }));
+    record.exposure.pageIds = unique(old.pageIds || []);
+    if (level > 0) {
+      record.exposure.firstSeenAt = old.evidence?.[0]?.date || old.lastReviewedAt || state.createdAt;
+      record.exposure.lastStudiedAt = old.lastReviewedAt || record.exposure.firstSeenAt;
+    }
+    // Legacy topic reviewCount also counted authoring. Keep it in legacyArchive.
+    if (record.mastery.verifiedLevel >= 3 && old.lastReviewedAt) {
+      record.memory.lastRecallAt = old.lastReviewedAt;
+      record.memory.nextCheckAt = old.nextReviewAt || '';
+      record.memory.schedulerVersion = 'legacy-topic';
+    }
+    if (old.noteFile && home) state.noteIndex[id] = { file: old.noteFile, conceptId: id };
+  }
+  const association = (item) => {
+    const ids = (item.conceptIds || []).filter((id) => Object.hasOwn(state.concepts, id));
+    if (ids.length) return ids;
+    const label = nameKey(item.topic);
+    if (!label) return [];
+    const matches = matchingConcepts(state, label);
+    if (matches.length) return matches.length === 1 ? [matches[0].id] : [];
+    const id = `c_${hash([clean, label, 'item']).slice(0, 20)}`;
+    return [putConcept(state, { id, name: label }, state.createdAt)];
+  };
+  if (home) {
+    const pages = readLegacyPages(subjectDir(home, clean));
+    const byId = new Map(pages.map(({ page }) => [page.id, page]));
+    for (const { page, file } of pages) {
+      const explicit = legacyByName.get(nameKey(page.topic));
+      const linked = values(state.concepts).filter((c) => state.learningRecords[c.id].exposure.pageIds.includes(page.id));
+      const ids = explicit?.length === 1 ? explicit : linked.length === 1 && !explicit ? [linked[0].id] : [];
+      state.pageIndex[recordKey(page.id, 'pageId')] = { ...pageRef(page), conceptIds: ids, file };
+    }
+    for (const { page } of pages) {
+      for (const note of page.marginNotes || []) {
+        const child = byId.get(note.expandedPageId);
+        const ids = child && state.pageIndex[child.id]?.conceptIds;
+        const alias = nameKey(note.term);
+        if (ids?.length !== 1 || !alias) continue;
+        const concept = state.concepts[ids[0]];
+        if (alias !== concept.name && !matchingConcepts(state, alias).length) concept.aliases.push(alias);
+      }
+      // A selected glossary term and the canonical term on its saved explanation are linked evidence.
+      for (const note of page.marginNotes || []) {
+        const id = resolveConceptId(state, note.term);
+        const alias = nameKey(note.anchorText);
+        if (id && alias && page.prereqTerms?.some((entry) => nameKey(entry.term) === alias) &&
+            !matchingConcepts(state, alias).length) state.concepts[id].aliases.push(alias);
+      }
+    }
+  }
+  state.flashcards = (rawState.flashcards || []).map((card) => ({ ...card, conceptIds: association(card) }));
+  state.mistakes = (rawState.mistakes || []).map((mistake) => ({ ...mistake, conceptIds: association(mistake) }));
+  return state;
+}
+
+export function loadState(home, slug, today) {
+  const raw = readJsonStrict(path.join(subjectDir(home, slug), 'state.json'));
+  if (raw === null) return null;
+  const state = migrateStateToV3(raw, { home, slug, today });
+  Object.defineProperty(state, 'topics', { get: () => legacyTopics(state), enumerable: false });
+  return state;
+}
+
+function pageRef(page) {
+  return {
+    id: page.id, title: page.title, topic: page.topic || page.title, kind: page.kind,
+    conceptIds: page.conceptIds || [], graphId: page.graphId || '', parentPageId: page.parentPageId || '',
+    colorTag: page.colorTag || 'none', createdAt: page.createdAt, updatedAt: page.updatedAt,
+    createdDate: page.createdDate || day(page.createdAt), marginNoteCount: page.marginNotes?.length || 0,
+    stackDepth: page.stack?.length || 0, hasSvg: Boolean(page.svg || page.retell?.correctedSvg),
+  };
+}
+
+function readIndexedPage(dir, state, id) {
+  const ref = state.pageIndex[recordKey(id, 'pageId')];
+  if (!ref) return null;
+  const page = readJsonStrict(assertInside(dir, path.join(dir, ref.file)));
+  if (!page) throw new Error(`Missing committed page: ${id}`);
+  return { ...page, conceptIds: ref.conceptIds, graphId: ref.graphId || page.graphId || '' };
+}
+
+export function getPage(home, slug, pageId, state = loadState(home, slug)) {
+  return state ? readIndexedPage(subjectDir(home, slug), state, pageId) : null;
+}
+
+export function listPages(home, slug, state = loadState(home, slug)) {
+  return values(state?.pageIndex).map(({ file, ...ref }) => ref)
+    .sort((a, b) => text(a.createdAt).localeCompare(text(b.createdAt)) || a.id.localeCompare(b.id));
+}
+
+export function listDetailNotes(home, slug, state = loadState(home, slug)) {
+  const dir = subjectDir(home, slug);
+  return values(state?.noteIndex).flatMap((note) => {
+    const file = assertInside(dir, path.join(dir, note.file));
+    if (!fs.existsSync(file)) return [];
+    return [{ ...note, slug: note.slug || path.basename(note.file, '.md'), topic: state.concepts[note.conceptId]?.name || '', content: stripBom(fs.readFileSync(file, 'utf8')) }];
+  });
+}
+
+export function assertAcyclicRequiredEdges(nodes, edges) {
+  const links = new Map(Object.keys(nodes).map((id) => [id, []]));
+  for (const edge of edges.filter(requiredEdge)) {
+    if (!links.has(edge.dependentId) || !links.has(edge.prerequisiteId)) throw new Error(`Dangling required edge: ${edge.id}`);
+    links.get(edge.dependentId).push(edge.prerequisiteId);
+  }
+  const completed = new Set();
+  const chain = [];
+  const onChain = new Map();
+  function visit(id) {
+    if (onChain.has(id)) {
+      const cycle = [...chain.slice(onChain.get(id)), id].map((key) => nodes[key]?.name ? `${key} (${nodes[key].name})` : key);
+      throw new Error(`Required dependency cycle: ${cycle.join(' -> ')}`);
+    }
+    if (completed.has(id)) return;
+    onChain.set(id, chain.length);
+    chain.push(id);
+    for (const next of links.get(id)) visit(next);
+    chain.pop();
+    onChain.delete(id);
+    completed.add(id);
+  }
+  for (const id of links.keys()) visit(id);
+}
+
+export function validateDependencyGraph(graph, concepts, { complete = true } = {}) {
+  const { nodes, edges, rootConceptId } = graph;
+  const warnings = [];
+  const questionIds = new Set((graph.subQuestions || []).map((question) => question.id));
+  if (questionIds.size !== (graph.subQuestions || []).length) throw new Error('Duplicate sub-question ID');
+  const carried = new Set();
+  const edgeIds = new Set();
+  const edgePairs = new Set();
+  const adjacency = new Map();
+  const necessary = new Set();
+  if (complete && !Object.hasOwn(nodes, rootConceptId)) throw new Error(`Missing graph root: ${rootConceptId}`);
+  for (const [id, node] of Object.entries(nodes)) {
+    if (!Object.hasOwn(concepts, id) || node.conceptId !== id) throw new Error(`Unknown graph concept: ${id}`);
+    if (!['root', 'intermediate', 'foundation'].includes(node.role)) throw new Error(`Invalid node role: ${id}`);
+    if (node.role === 'root' && id !== rootConceptId || complete && id === rootConceptId && node.role !== 'root') {
+      throw new Error(`Invalid root role: ${id}`);
+    }
+    for (const question of node.subQuestions || []) {
+      if (complete && !questionIds.has(question)) throw new Error(`Unknown sub-question: ${question}`);
+      carried.add(question);
+    }
+    const name = concepts[id].name;
+    if (name.split(/、|；|或与|以及|(?<!参)与|及(?!时)/u).map(text).filter(Boolean).length > 2) {
+      warnings.push(`Possible bundled concept ${id} (${name}). Split independently assessable mechanisms.`);
+    }
+    adjacency.set(id, []);
+  }
+  for (const question of questionIds) {
+    if (complete && !carried.has(question)) throw new Error(`Uncovered sub-question: ${question}`);
+  }
+  for (const edge of edges) {
+    if (edgeIds.has(edge.id)) throw new Error(`Duplicate edge ID: ${edge.id}`);
+    edgeIds.add(edge.id);
+    if (!adjacency.has(edge.dependentId) || !adjacency.has(edge.prerequisiteId)) throw new Error(`Dangling edge: ${edge.id}`);
+    if (edge.dependentId === edge.prerequisiteId) throw new Error(`Self dependency: ${edge.dependentId} -> ${edge.prerequisiteId}`);
+    if (!['required', 'supporting', 'candidate'].includes(edge.kind) ||
+        !['active', 'candidate', 'rejected'].includes(edge.status) ||
+        edge.status !== 'rejected' && (edge.status === 'candidate') !== (edge.kind === 'candidate')) {
+      throw new Error(`Invalid dependency kind/status: ${edge.id}`);
+    }
+    if (edge.kind === 'required' && !text(edge.reason)) throw new Error(`Required edge reason is missing: ${edge.id}`);
+    if (edge.status === 'rejected') continue;
+    const pair = `${edge.dependentId}\0${edge.prerequisiteId}\0${edge.kind}`;
+    if (edgePairs.has(pair)) throw new Error(`Duplicate dependency: ${edge.id}`);
+    edgePairs.add(pair);
+    if (activeEdge(edge)) adjacency.get(edge.dependentId).push(edge.prerequisiteId);
+    if (requiredEdge(edge)) necessary.add(edge.dependentId);
+  }
+  assertAcyclicRequiredEdges(Object.fromEntries(Object.keys(nodes).map((id) => [id, concepts[id]])), edges);
+  if (edges.some((edge) => activeEdge(edge) && edge.kind === 'supporting')) {
+    assertAcyclicRequiredEdges(concepts, edges.filter(activeEdge).map((edge) => ({ ...edge, kind: 'required' })));
+  }
+  if (!complete) return warnings;
+  const reachable = new Set();
+  const pending = [rootConceptId];
+  while (pending.length) {
+    const id = pending.pop();
+    if (reachable.has(id)) continue;
+    reachable.add(id);
+    pending.push(...adjacency.get(id));
+  }
+  // Candidate-only endpoints remain visible outside the published dependency closure.
+  const candidateEndpoints = new Set(edges.filter((e) => e.status !== 'active').map((e) => e.prerequisiteId));
+  for (const [id, node] of Object.entries(nodes)) {
+    if (!reachable.has(id)) {
+      if (node.provisional && candidateEndpoints.has(id)) continue;
+      throw new Error(`Unreachable graph concept: ${id}`);
+    }
+    if (!necessary.has(id) && !text(node.foundationReason)) throw new Error(`Missing foundationReason for leaf ${id} (${concepts[id].name})`);
+  }
+  return warnings;
+}
+
+function recordsForConcept(state, id) {
+  const linked = (item) => !item.isDemo && item.conceptIds?.some((key) => canonicalConceptId(state, key) === id);
+  return {
+    cards: state.flashcards.filter((item) => linked(item) && item.status !== 'resolved'),
+    mistakes: state.mistakes.filter(linked),
+  };
+}
+
+export function computeConceptStatus(conceptId, state, today) {
+  const date = todayIso(today);
+  const id = canonicalConceptId(state, conceptId);
+  const record = state.learningRecords[id] || newLearningRecord();
+  const { exposure, mastery, calibration, memory } = record;
+  const { cards, mistakes } = recordsForConcept(state, id);
+  const open = mistakes.filter((item) => item.status !== 'resolved');
+  const recalled = cards.filter((card) => card.reps > 0 || card.lapses > 0);
+  const failed = (item) => item.lastOutcome === 'again' || (!item.lastOutcome && item.lapses > 0 && !item.streak);
+  const recallItems = [...recalled, ...open.filter((item) => item.reps > 0 || item.lapses > 0)];
+  const checked = Boolean(memory.lastRecallAt || memory.reps > 0 || memory.lapses > 0 || recallItems.length);
+  const failureDates = [memory.lastOutcome === 'again' && (memory.lastOutcomeAt || memory.lastRecallAt),
+    ...recallItems.filter(failed).map((item) => item.lastOutcomeAt || item.lastReviewedAt),
+    ...open.map((item) => item.createdTimestamp || item.createdAt)].filter(Boolean);
+  const laterThanCalibration = (stamp) => stamp && (stamp.length === 10 ? stamp > day(calibration.setAt) : stamp > calibration.setAt);
+  const expires = calibration?.reviewAfter || '';
+  const effectiveCheck = memory.nextCheckAt || '';
+  const dueCards = cards.filter((card) => card.nextReviewAt && card.nextReviewAt <= date);
+  const base = {
+    effectiveLevel: mastery.level, verifiedLevel: mastery.verifiedLevel,
+    pendingVerification: mastery.pendingVerification, nextCheckAt: effectiveCheck, reviewAfter: expires,
+    openMistakeCount: open.length, dueFlashcardCount: dueCards.length, hasRealRecall: checked,
+    retrievability: null,
+  };
+  const probabilities = recalled.filter((item) => item.lastReviewedAt).map((item) => computeRetrievability(item, date));
+  if (memory.lastRecallAt) probabilities.push(computeRetrievability({ ...memory, lastReviewedAt: day(memory.lastRecallAt) }, date));
+  if (probabilities.length) base.retrievability = Math.min(...probabilities);
+  const result = (status, reasonCode, source, reasonDetail = '') => ({ ...base, status, reasonCode, source, reasonDetail });
+  const calibrationCurrent = calibration?.status === 'review' ? (!expires || expires >= date) : (!expires || expires > date);
+  const laterSuccess = [memory.lastOutcome === 'good' && memory.lastRecallAt,
+    ...recallItems.filter((item) => item.lastOutcome === 'good').map((item) => item.lastOutcomeAt)].filter(Boolean);
+  if (calibration && day(calibration.setAt) <= date && calibrationCurrent && !failureDates.some(laterThanCalibration) &&
+      (calibration.status === 'solid' || !laterSuccess.some(laterThanCalibration))) {
+    return result(calibration.status, 'manual_calibration', 'calibration', calibration.note);
+  }
+  const hasAttempt = mastery.attempts.some((entry) => !entry.legacy || ['retell', 'quiz', 'assessment'].includes(entry.kind));
+  const expiredSolid = calibration?.status === 'solid' && expires && expires <= date;
+  const explicitReview = calibration?.status === 'review' && day(calibration.setAt) <= date && !laterSuccess.some(laterThanCalibration);
+  if (!exposure.firstSeenAt && !checked && !hasAttempt && !mistakes.length && !expiredSolid && !explicitReview) {
+    return result('unlearned', 'no_exposure', 'none');
+  }
+  if (open.length) return result('review', 'open_mistake', 'mistake', open.map((item) => item.id).join(', '));
+  if (memory.lastOutcome === 'again' || recalled.some(failed)) return result('review', 'recall_failed', 'recall');
+  if (expiredSolid && !laterSuccess.some(laterThanCalibration)) {
+    return result('review', 'calibration_expired', 'calibration');
+  }
+  const recallDue = recalled.some((item) => item.nextReviewAt && item.nextReviewAt <= date);
+  if (explicitReview) return result('review', 'manual_check_due', 'calibration', calibration.note);
+  if ((checked && effectiveCheck && effectiveCheck <= date) || recallDue) {
+    return result('review', 'check_due', 'recall');
+  }
+  if (mastery.verifiedLevel >= 3 && !mastery.pendingVerification && checked &&
+      (effectiveCheck > date || recalled.some((item) => item.nextReviewAt > date))) return result('solid', 'verified_and_current', 'verified');
+  return result('shallow', mastery.pendingVerification ? 'pending_verification' : 'insufficient_mastery', 'exposure', mastery.pendingReason);
+}
+
+export function dependencyAdjacency(graph, predicate = requiredEdge) {
+  const prereqsById = Object.fromEntries(Object.keys(graph.nodes).map((id) => [id, []]));
+  const dependentsById = Object.fromEntries(Object.keys(graph.nodes).map((id) => [id, []]));
+  for (const edge of graph.edges.filter(predicate)) {
+    const prereqs = prereqsById[edge.dependentId];
+    if (prereqs.includes(edge.prerequisiteId)) continue;
+    prereqs.push(edge.prerequisiteId);
+    dependentsById[edge.prerequisiteId].push(edge.dependentId);
+  }
+  return { prereqsById, dependentsById };
+}
+
+function requireConcept(state, id) {
+  const canonical = canonicalConceptId(state, id);
+  if (!canonical) throw new Error(`Unknown conceptId: ${id}`);
+  return canonical;
+}
+
+function associationIds(state, input) {
+  const ids = input.conceptIds || (input.conceptId ? [input.conceptId] : []);
+  if (ids.length) return unique(ids.map((id) => requireConcept(state, id)));
+  if (!text(input.topic)) return [];
+  const name = resolveConceptId(state, input.topic);
+  if (!name) throw new Error(`Unknown or ambiguous topic: ${input.topic}. Supply conceptIds.`);
+  return [name];
+}
+
+function graphNode(state, graph, input, date) {
+  const id = input.conceptId && !input.name ? requireConcept(state, input.conceptId) : putConcept(state, input, date);
+  const existing = graph.nodes[id];
+  graph.nodes[id] = {
+    ...existing,
+    conceptId: id, role: input.role || existing?.role || 'intermediate',
+    whyNeeded: text(input.whyNeeded ?? existing?.whyNeeded),
+    foundationReason: text(input.foundationReason ?? existing?.foundationReason),
+    subQuestions: unique(input.subQuestions ?? existing?.subQuestions ?? []),
+  };
+  return id;
+}
+
+function graphEdge(state, graph, input, timestamp) {
+  const dependentId = requireConcept(state, input.dependentId);
+  const prerequisiteId = requireConcept(state, input.prerequisiteId);
+  const kind = input.kind || 'required';
+  const explicit = input.id && recordKey(input.id, 'edgeId');
+  const existing = graph.edges.find((edge) => explicit ? edge.id === explicit :
+    edge.dependentId === dependentId && edge.prerequisiteId === prerequisiteId && edge.kind === kind);
+  if (existing && (existing.dependentId !== dependentId || existing.prerequisiteId !== prerequisiteId)) {
+    throw new Error(`Edge ID already identifies different endpoints: ${explicit}`);
+  }
+  const edge = {
+    id: existing?.id || explicit || generateId('e'), dependentId, prerequisiteId, kind,
+    status: input.status || existing?.status || (kind === 'candidate' ? 'candidate' : 'active'),
+    reason: text(input.reason ?? existing?.reason), condition: text(input.condition ?? existing?.condition),
+    sourceAnchor: input.sourceAnchor ?? existing?.sourceAnchor ?? null, createdAt: existing?.createdAt || timestamp,
+  };
+  if (existing) Object.assign(existing, edge);
+  else graph.edges.push(edge);
+  return edge;
+}
+
+function applyGraphDraft(state, input, date, timestamp, touched) {
+  const graphId = recordKey(input.draftId || input.graphId || generateId('g'), 'graphId');
+  const graph = state.dependencyGraphs[graphId] || {
+    id: graphId, title: '', rootConceptId: '', scopeNote: '', status: 'draft', graphRevision: 0,
+    subQuestions: [], nodes: dictionary(), edges: [], activePlan: null, createdAt: timestamp,
+  };
+  if (graph.status === 'published') throw new Error('Published graphs are updated via discoveredDependencies or candidate decisions');
+  const oldRoot = graph.rootConceptId;
+  graph.title = text(input.title ?? graph.title);
+  graph.scopeNote = text(input.scopeNote ?? graph.scopeNote);
+  for (const question of input.subQuestions || []) {
+    const index = graph.subQuestions.findIndex((entry) => entry.id === question.id);
+    if (index === -1) graph.subQuestions.push(question);
+    else graph.subQuestions[index] = question;
+  }
+  for (const node of input.nodes || []) graphNode(state, graph, node, date);
+  const root = input.rootConceptId || oldRoot || Object.keys(graph.nodes).find((id) => graph.nodes[id].role === 'root');
+  if (root) graph.rootConceptId = canonicalConceptId(state, root) || recordKey(root, 'rootConceptId');
+  for (const edge of input.edges || []) graphEdge(state, graph, edge, timestamp);
+  state.dependencyGraphs[graphId] = graph;
+  touched.add(graphId);
+  if (input.commit) publishDraft(state, graphId, touched);
+  return graphId;
+}
+
+function publishDraft(state, graphId, touched) {
+  const graph = state.dependencyGraphs[recordKey(graphId, 'graphId')];
+  if (graph?.status !== 'draft' && !(graph?.status === 'published' && touched.has(graphId))) throw new Error(`Draft graph not found: ${graphId}`);
+  if (!graph.title) throw new Error('Graph title is required to publish');
+  graph.status = 'published';
+  state.activeGraphId = graph.id;
+  touched.add(graphId);
+}
+
+function applyDiscoveries(state, discoveries, date, timestamp, touched) {
+  for (const input of discoveries) {
+    const graphId = recordKey(input.graphId || state.activeGraphId, 'graphId');
+    const graph = state.dependencyGraphs[graphId];
+    if (graph?.status !== 'published') throw new Error(`Published graph not found: ${graphId}`);
+    const dependentId = requireConcept(state, input.dependentId);
+    if (!Object.hasOwn(graph.nodes, dependentId)) throw new Error(`Unknown dependent in graph: ${dependentId}`);
+    const grounded = input.grounded;
+    const targetId = input.prerequisiteId || input.prerequisite?.conceptId;
+    const existingTarget = targetId && canonicalConceptId(state, targetId);
+    const namedTarget = input.prerequisite?.name && resolveConceptId(state, input.prerequisite.name);
+    const oldNode = graph.nodes[existingTarget || namedTarget];
+    const isNew = !oldNode || oldNode.provisional;
+    const previousFoundation = oldNode?.foundationReason;
+    const foundation = text(input.prerequisite?.foundationReason ?? previousFoundation);
+    const requested = input.kind || 'candidate';
+    const proven = grounded && text(input.reason) && (!isNew || foundation);
+    const kind = requested !== 'candidate' && proven ? requested : 'candidate';
+    const decided = graph.edges.find((edge) => edge.dependentId === dependentId && edge.prerequisiteId === (existingTarget || namedTarget) && edge.decision);
+    if (decided) continue;
+    const prerequisiteId = graphNode(state, graph, {
+      ...input.prerequisite, conceptId: targetId,
+      ...(isNew ? { role: 'foundation' } : {}),
+    }, date);
+    if (isNew && kind === 'candidate') graph.nodes[prerequisiteId].provisional = true;
+    if (kind !== 'candidate') delete graph.nodes[prerequisiteId].provisional;
+    if (kind !== 'candidate') {
+      const pending = graph.edges.find((edge) => edge.dependentId === dependentId && edge.prerequisiteId === prerequisiteId && edge.status === 'candidate');
+      const alreadyActive = graph.edges.some((edge) => edge.dependentId === dependentId && edge.prerequisiteId === prerequisiteId && edge.kind === kind && edge.status === 'active');
+      if (pending && !alreadyActive) {
+        graphEdge(state, graph, { ...input, id: pending.id, dependentId, prerequisiteId, kind, status: 'active' }, timestamp);
+        touched.add(graphId);
+        continue;
+      }
+    }
+    graphEdge(state, graph, { ...input, dependentId, prerequisiteId, kind, status: kind === 'candidate' ? 'candidate' : 'active' }, timestamp);
+    touched.add(graphId);
+  }
+}
+
+function applyCandidateDecision(state, input, touched) {
+  const graph = state.dependencyGraphs[recordKey(input.graphId, 'graphId')];
+  const edge = graph?.edges.find((item) => item.id === input.edgeId && item.status === 'candidate');
+  if (!edge) throw new Error(`Pending candidate edge not found: ${input.edgeId}`);
+  if (!['confirm', 'reject'].includes(input.decision)) throw new Error('Invalid candidate decision');
+  edge.decision = input.decision;
+  if (input.decision === 'confirm') {
+    edge.kind = input.kind || 'required';
+    edge.status = 'active';
+    edge.reason = text(input.reason || edge.reason);
+    const node = graph.nodes[edge.prerequisiteId];
+    if (input.foundationReason) node.foundationReason = text(input.foundationReason);
+    delete node.provisional;
+  } else edge.status = 'rejected';
+  touched.add(graph.id);
+}
+
+const PLAN_ACTIONS = new Set(['learn', 'deep_dive', 'quick_explain', 'review', 'diagnose', 'revisit', 'assess']);
+
+export function dependencyPlanningMetrics(graph, statuses) {
+  const { prereqsById, dependentsById } = dependencyAdjacency(graph);
+  const unsatisfiedById = dictionary();
+  const loadById = dictionary();
+  const outerFringe = [];
+  const innerFringe = [];
+  const blockers = [];
+  const candidateOnly = (id) => graph.nodes[id].provisional;
+  const isSolid = (id) => statuses[id]?.status === 'solid';
+  function closure(links, start) {
+    const seen = new Set();
+    const pending = [...links[start]];
+    while (pending.length) {
+      const id = pending.pop();
+      if (seen.has(id)) continue;
+      seen.add(id);
+      pending.push(...links[id]);
+    }
+    return [...seen];
+  }
+  for (const [id, prereqs] of Object.entries(prereqsById)) {
+    if (candidateOnly(id)) continue;
+    const missing = prereqs.filter((prereq) => !isSolid(prereq));
+    const unready = closure(prereqsById, id).filter((prereq) => !isSolid(prereq));
+    const estimatedLoad = missing.length * 2 + unready.length;
+    unsatisfiedById[id] = missing;
+    loadById[id] = { unmetRequiredCount: missing.length, directPrerequisiteCount: prereqs.length,
+      unmetTransitiveCount: unready.length, score: estimatedLoad, heuristic: true };
+    if (!isSolid(id) && !missing.length) outerFringe.push(id);
+    if (isSolid(id)) {
+      if (dependentsById[id].some((parent) => !isSolid(parent)) || !dependentsById[id].length) innerFringe.push(id);
+    } else if (dependentsById[id].length) {
+      blockers.push({ conceptId: id, directDependentCount: dependentsById[id].length,
+        transitiveDependentCount: closure(dependentsById, id).length });
+    }
+  }
+  blockers.sort((a, b) => b.directDependentCount - a.directDependentCount || b.transitiveDependentCount - a.transitiveDependentCount || a.conceptId.localeCompare(b.conceptId));
+  return { outerFringe, innerFringe, blockers, unsatisfiedById, loadById };
+}
+
+function applyStudyPlan(state, input, date, timestamp, baseRevision) {
+  const graph = state.dependencyGraphs[recordKey(input.graphId || state.activeGraphId, 'graphId')];
+  if (graph?.status !== 'published') throw new Error('Study plan requires a published graph');
+  if (input.graphRevision !== graph.graphRevision || input.stateRevision !== baseRevision) throw new Error('Study plan snapshot is stale');
+  if (!Array.isArray(input.steps) || !input.steps.length) throw new Error('Study plan requires steps');
+  const ready = new Set(Object.keys(graph.nodes).filter((id) => computeConceptStatus(id, state, date).status === 'solid'));
+  const { prereqsById } = dependencyAdjacency(graph);
+  let duration = 0;
+  const steps = input.steps.map((step, index) => {
+    const id = requireConcept(state, step.conceptId);
+    if (!graph.nodes[id] || graph.nodes[id].provisional) throw new Error(`Plan step is outside the validated graph: ${id}`);
+    if (step.stepNo != null && step.stepNo !== index + 1) throw new Error('Plan step numbers must be consecutive');
+    if (!PLAN_ACTIONS.has(step.action) || !Number.isFinite(step.estMinutes) || step.estMinutes <= 0 ||
+        !text(step.why) || !text(step.passCriteria) || !text(step.fallbackAction)) throw new Error(`Invalid plan step: ${id}`);
+    const blocking = prereqsById[id].filter((prereq) => !ready.has(prereq));
+    if (blocking.length && ['learn', 'deep_dive', 'assess', 'revisit'].includes(step.action)) {
+      throw new Error(`Plan step ${id} precedes required prerequisites: ${blocking.join(', ')}`);
+    }
+    if (!blocking.length && ['learn', 'deep_dive', 'review', 'diagnose', 'assess'].includes(step.action)) ready.add(id);
+    duration += step.estMinutes;
+    return { ...step, stepNo: index + 1, conceptId: id };
+  });
+  if (input.availableMinutes != null && input.availableMinutes < duration) throw new Error('Study plan exceeds available minutes');
+  if (!text(input.rationale)) throw new Error('Study plan requires a rationale');
+  graph.activePlan = {
+    planId: recordKey(input.planId || generateId('plan'), 'planId'), createdAt: timestamp,
+    graphRevision: input.graphRevision, stateRevision: input.stateRevision, rationale: text(input.rationale), steps,
+  };
+  return graph.id;
+}
+
+function upsertCard(state, input, date) {
+  const ids = associationIds(state, input);
+  const front = normalizeEscapedNewlines(text(input.front));
+  const back = normalizeEscapedNewlines(text(input.back));
+  if (!front || !back || !ids.length) throw new Error('Flashcard requires front, back and conceptIds');
+  const existing = state.flashcards.find((item) => input.id ? item.id === input.id :
+    item.front === front && item.conceptIds?.length === ids.length && ids.every((id) => item.conceptIds.includes(id)));
+  const card = {
+    id: recordKey(input.id || generateId('f'), 'itemId'), createdAt: date, lastReviewedAt: '',
+    nextReviewAt: input.dueToday ? date : addDaysIso(date, 1), stabilityDays: 1, difficulty: 2, reps: 0, lapses: 0, streak: 0,
+    schedulerVersion: SCHEDULER, ...existing, conceptIds: ids, front, back,
+    source: text(input.source ?? existing?.source), isDemo: input.isDemo ?? existing?.isDemo ?? false,
+  };
+  if (existing) Object.assign(existing, card);
+  else state.flashcards.push(card);
+  return card;
+}
+
+function putMistake(state, input, date, timestamp, page) {
+  const ids = associationIds(state, input);
+  if (!ids.length || !text(input.question) || !text(input.gap) || !text(input.fix)) {
+    throw new Error('Mistake requires conceptIds, question, gap and fix');
+  }
+  let isDemo = Boolean(input.isDemo);
+  if (input.quizPageId) {
+    const item = page(input.quizPageId)?.quiz?.items[input.quizItemIndex];
+    if (!item) throw new Error('Mistake references an unknown quiz item');
+    isDemo ||= Boolean(item.isDemo);
+  }
+  const id = recordKey(input.id || generateId('m'), 'itemId');
+  if (state.mistakes.some((item) => item.id === id)) throw new Error(`Mistake ID already exists: ${id}`);
+  const mistake = {
+    ...input, id, conceptIds: ids, kind: input.kind || 'concept', status: 'open', isDemo,
+    createdAt: date, createdTimestamp: timestamp, lastReviewedAt: '', nextReviewAt: addDaysIso(date, 1),
+    reviewCount: 0, stabilityDays: 1, difficulty: 2.2, reps: 0, lapses: 0, streak: 0, schedulerVersion: SCHEDULER,
+  };
+  state.mistakes.push(mistake);
+  return mistake;
+}
+
+function applyReview(state, { itemId, kind, outcome, note }, date, timestamp) {
+  if (!['flashcard', 'mistake', 'concept'].includes(kind) || !['good', 'again', 'resolved'].includes(outcome)) throw new Error('Invalid review operation');
+  if (kind === 'concept') {
+    if (outcome === 'resolved') throw new Error('Only mistakes can be resolved');
+    const id = requireConcept(state, itemId);
+    const memory = state.learningRecords[id].memory;
+    const { lastReviewedAt, nextReviewAt, ...schedule } = applyForgettingCurve({
+      ...memory, lastReviewedAt: day(memory.lastRecallAt),
+    }, outcome, date);
+    Object.assign(memory, schedule, { lastRecallAt: timestamp, nextCheckAt: nextReviewAt, lastOutcome: outcome, lastOutcomeAt: timestamp });
+    state.reviewEvents.push({ kind, itemId: id, outcome, date, at: timestamp });
+    return memory;
+  }
+  const item = (kind === 'flashcard' ? state.flashcards : state.mistakes).find((entry) => entry.id === itemId);
+  if (!item || item.isDemo) throw new Error(`Review item not found: ${itemId}`);
+  if (kind === 'mistake' && item.status === 'resolved') {
+    if (outcome === 'resolved') return item;
+    throw new Error(`Mistake is already resolved: ${itemId}`);
+  }
+  if (outcome === 'resolved') {
+    if (kind !== 'mistake') throw new Error('Only mistakes can be resolved');
+    Object.assign(item, { status: 'resolved', resolvedAt: date, resolutionNote: text(note || item.fix) });
+    return item;
+  }
+  // The pre-review timestamp participates in the spacing bonus.
+  const schedule = applyForgettingCurve(item, outcome, date);
+  Object.assign(item, schedule, { lastOutcome: outcome, lastOutcomeAt: timestamp });
+  if (kind === 'mistake') {
+    item.reviewCount = Number(item.reviewCount || 0) + 1;
+    item.successDays = outcome === 'good' ? unique([...(item.successDays || []), date]) : [];
+    if (item.successDays.length >= 3) Object.assign(item, { status: 'resolved', resolvedAt: date, resolutionNote: text(note || item.fix) });
+  }
+  state.reviewEvents.push({ kind, itemId, outcome, date, at: timestamp });
+  return item;
+}
+
+function applyCalibration(state, input, date, timestamp) {
+  const id = requireConcept(state, input.conceptId);
+  if (!STATUSES.has(input.status)) throw new Error('Invalid concept status');
+  const record = state.learningRecords[id];
+  const reviewAfter = input.reviewAfter ? validatedDate(input.reviewAfter, 'reviewAfter') :
+    input.status === 'solid' ? addDaysIso(date, 7) : input.status === 'review' ? date : '';
+  if (reviewAfter && reviewAfter < date) throw new Error('reviewAfter cannot be in the past');
+  if (input.status === 'solid' && reviewAfter <= date) throw new Error('A solid calibration needs a future reviewAfter');
+  record.calibration = { status: input.status, setAt: timestamp, reviewAfter, note: text(input.note) };
+  if (input.status === 'unlearned') record.mastery.level = 0;
+  if (input.status === 'shallow') record.mastery.level = Math.min(2, Math.max(1, record.mastery.level));
+  if (input.status === 'solid') record.mastery.level = Math.max(3, record.mastery.level);
+  if (input[legacyPageInput] !== undefined) record.mastery.level = input[legacyPageInput];
+  record.memory.nextCheckAt = input.status === 'review' ? date : input.status === 'unlearned' ? '' : reviewAfter;
+  return id;
+}
+
+function validatePage(page, existing) {
+  if (!PAGE_KINDS.has(page.kind) || !text(page.title)) throw new Error(`Invalid page kind or title: ${page.kind}`);
+  const hasTexts = (list, key) => Array.isArray(list) && list.length > 0 && list.every((entry) => text(entry[key]));
+  if (page.kind === 'whiteboard' && (!page.whitebox?.premises?.length || !page.whitebox.premises.every(text) || !text(page.whitebox?.derivation))) {
+    throw new Error('Whiteboard requires premises and derivation');
+  }
+  if (page.kind === 'reading' && (!text(page.readingMeta?.sourceTitle) || !hasTexts(page.readingBlocks, 'text'))) {
+    throw new Error('Reading requires sourceTitle and non-empty reading blocks');
+  }
+  if (['whiteboard', 'reading'].includes(page.kind) && !text(page.microCheck?.prompt)) throw new Error('Lesson requires microCheck.prompt');
+  if (page.microCheck?.status === 'passed' && existing?.microCheck?.status !== 'passed') {
+    throw new Error('Submit assessment outcomes via previousMicroCheckUpdate');
+  }
+  if (page.kind === 'retell_diff' && ['learnerText', 'verdict', 'learnerSvg', 'correctedSvg', 'modelName'].some((field) => !text(page.retell?.[field]))) {
+    throw new Error('Retell requires learnerText, verdict, both SVGs and modelName');
+  }
+  if (page.kind === 'quiz' && !hasTexts(page.quiz?.items, 'prompt')) throw new Error('Quiz requires non-empty items');
+  if (page.kind === 'defense' && (!text(page.defense?.committeeQuestion) || !text(page.defense?.standard30sScript))) {
+    throw new Error('Defense requires committeeQuestion and standard30sScript');
+  }
+}
+
+function noteMarkdown(input, name, date) {
+  return [
+    `# 细节卡片：${name}`, `- 更新日期：${date}`, input.source && `- 出处：${input.source}`,
+    `## 一句话本质\n\n${input.essence}`, `## 精确术语与定义\n\n${input.definition}`,
+    `## 推导与机制\n\n${input.derivation}`, `## 边界与反例\n\n${input.boundary}`, '',
+  ].filter(Boolean).join('\n\n') + '\n';
+}
+
+function setExposure(record, timestamp, pageId, quick = false) {
+  record.exposure.firstSeenAt ||= timestamp;
+  record.exposure.lastStudiedAt = timestamp;
+  if (pageId) record.exposure.pageIds = unique([...record.exposure.pageIds, pageId]);
+  if (quick) record.exposure.quickExplainCount++;
+}
+
+function applyMicroCheck(state, previous, input, date, timestamp) {
+  if (!previous?.microCheck?.prompt) throw new Error(`Micro-check not found: ${input.pageId}`);
+  if (!['pending', 'passed', 'deferred', 'failed'].includes(input.status)) throw new Error('Invalid micro-check status');
+  const answer = text(input.learnerAnswer ?? previous.microCheck.learnerAnswer);
+  const evaluated = ['passed', 'failed'].includes(input.status);
+  if (evaluated && !answer) throw new Error('Micro-check assessment requires a learner answer');
+  const page = { ...previous, updatedAt: timestamp, microCheck: {
+    ...previous.microCheck, status: input.status, learnerAnswer: answer,
+    feedback: text(input.feedback ?? previous.microCheck.feedback), completedAt: evaluated ? timestamp : '',
+  } };
+  for (const id of page.conceptIds || []) {
+    const record = state.learningRecords[requireConcept(state, id)];
+    if (input.status === 'deferred') {
+      record.mastery.pendingVerification = true;
+      record.mastery.pendingReason = 'micro_check_deferred';
+    }
+    if (!evaluated) continue;
+    const outcome = input.status === 'passed' ? 'good' : 'again';
+    const attemptId = input.attemptId || generateId('attempt');
+    if (record.mastery.attempts.some((entry) => entry.attemptId === attemptId)) throw new Error(`Attempt already recorded: ${attemptId}`);
+    setExposure(record, timestamp, page.id);
+    record.mastery.attempts.push({ attemptId, pageId: page.id, kind: 'micro_check', status: input.status, at: timestamp, assisted: Boolean(input.assisted) });
+    if (outcome === 'good' && !input.assisted) {
+      const level = Math.min(page.microCheck.mode === 'explain' ? 3 : 4, input.level || 3);
+      record.mastery.verifiedLevel = Math.max(record.mastery.verifiedLevel, level);
+      record.mastery.level = Math.max(record.mastery.level, level);
+      record.mastery.pendingVerification = false;
+      record.mastery.pendingReason = '';
+    } else if (outcome === 'again' || input.assisted) {
+      record.mastery.pendingVerification = true;
+      record.mastery.pendingReason = outcome === 'again' ? 'micro_check_failed' : 'assisted_assessment';
+    }
+    if (!input.assisted || outcome === 'again') applyReview(state, { kind: 'concept', itemId: id, outcome }, date, timestamp);
+  }
+  return page;
+}
+
+function applyMemoryUpdate(state, input, date, timestamp) {
+  const id = putConcept(state, input.conceptId && !input.name ? { ...input, topic: undefined } : input, date);
+  const record = state.learningRecords[id];
+  if (input.exposure) setExposure(record, timestamp, input.pageId, input.exposure === 'quick_explain');
+  if (input[legacyPageInput] && input.pageId) {
+    record.mastery.attempts.push({ legacy: true, pageId: input.pageId, ...input[legacyPageInput] });
+  }
+  if (input.nextCheckAt != null) record.memory.nextCheckAt = input.nextCheckAt ? validatedDate(input.nextCheckAt, 'nextCheckAt') : '';
+  if (input.pendingVerification !== undefined) {
+    record.mastery.pendingVerification = input.pendingVerification;
+    record.mastery.pendingReason = input.pendingVerification ? text(input.pendingReason) : '';
+  }
+  if (input.level != null) {
+    if (!Number.isInteger(input.level) || input.level < 0 || input.level > 5) throw new Error('Invalid mastery level');
+    if (input.level > 2 && input.level > record.mastery.verifiedLevel) throw new Error('Mastery level above 2 requires a verified assessment');
+    record.mastery.level = input.level;
+  }
+  if (input.assessment) {
+    const { attemptId, status, kind, level, assisted, evidence } = input.assessment;
+    recordKey(attemptId, 'attemptId');
+    if (!['passed', 'failed'].includes(status) || !text(evidence) || !['quiz', 'retell', 'defense', 'transfer'].includes(kind)) {
+      throw new Error(`Invalid assessment: ${attemptId}`);
+    }
+    if (record.mastery.attempts.some((entry) => entry.attemptId === attemptId)) throw new Error(`Attempt already recorded: ${attemptId}`);
+    setExposure(record, timestamp, input.pageId);
+    record.mastery.attempts.push({ ...input.assessment, pageId: input.pageId || '', at: timestamp });
+    if (status === 'passed' && !assisted) {
+      const verified = Math.max(1, Math.min(kind === 'transfer' ? 5 : 4, level || 3));
+      record.mastery.verifiedLevel = Math.max(record.mastery.verifiedLevel, verified);
+      record.mastery.level = Math.max(record.mastery.level, verified);
+      record.mastery.pendingVerification = false;
+      record.mastery.pendingReason = '';
+    } else {
+      record.mastery.pendingVerification = true;
+      record.mastery.pendingReason = status === 'failed' ? 'assessment_failed' : 'assisted_assessment';
+    }
+    if (!assisted || status === 'failed') applyReview(state, { kind: 'concept', itemId: id, outcome: status === 'failed' ? 'again' : 'good' }, date, timestamp);
+  }
+}
+
+function withSubjectLock(home, slug, work) {
+  const dir = subjectDir(home, slug);
+  const existingHome = fs.existsSync(home);
+  fs.mkdirSync(home, { recursive: true });
+  const lock = `${dir}.write-lock`;
+  let fd;
+  for (let attempt = 0; fd === undefined; attempt++) {
+    try {
+      fd = fs.openSync(lock, 'wx');
+    } catch (error) {
+      if (error.code !== 'EEXIST' || attempt >= 7) throw error;
+      sleepSync(25 * (attempt + 1));
+    }
+  }
+  try {
+    fs.writeFileSync(fd, `${process.pid}\n`);
+    return work(dir);
+  } finally {
+    fs.closeSync(fd);
+    fs.unlinkSync(lock);
+    if (!existingHome) removeEmptyDirectory(home);
+  }
+}
+
+function removeEmptyDirectory(dir) {
+  try { fs.rmdirSync(dir); } catch (error) {
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+  }
+}
+
+function writeTransaction(dir, state, files) {
+  const prepared = [];
+  const newDirectories = new Set();
+  const serialized = JSON.stringify(state, null, 2) + '\n';
+  try {
+    for (const [relative, content] of files) {
+      const file = assertInside(dir, path.join(dir, relative));
+      const parent = path.dirname(file);
+      for (let folder = parent; !fs.existsSync(folder); folder = path.dirname(folder)) newDirectories.add(folder);
+      fs.mkdirSync(parent, { recursive: true });
+      const fd = fs.openSync(file, 'wx');
+      prepared.push(file);
+      try {
+        fs.writeFileSync(fd, content, 'utf8');
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+    }
+    if (!fs.existsSync(dir)) newDirectories.add(dir);
+    writeFileAtomic(path.join(dir, 'state.json'), serialized);
+  } catch (error) {
+    for (const file of prepared) fs.rmSync(file, { force: true });
+    for (const folder of [...newDirectories].sort((a, b) => b.length - a.length)) removeEmptyDirectory(folder);
+    throw error;
+  }
+}
+
+function refreshDerived(dir, state, date) {
+  const labels = { unlearned: '未学', shallow: '需深化', review: '待复习', solid: '稳固' };
+  const rows = values(state.concepts).map((concept) => [concept, computeConceptStatus(concept.id, state, date)]);
+  const views = {
+    'map.md': [`# ${state.title}`, '', `档案修订 ${state.revision}`, '', '| 概念 | 状态 | 检查日 |', '| --- | --- | --- |',
+      ...rows.map(([c, s]) => `| ${escapeMdCell(c.name)} | ${labels[s.status]} | ${s.nextCheckAt || '—'} |`)],
+    'plan.md': [`# ${state.title} · 学习与复习`, '', `档案修订 ${state.revision}`, '',
+      ...rows.filter(([, s]) => s.status === 'review').map(([c]) => `- ${c.name}`), '',
+      ...values(state.dependencyGraphs).filter((graph) => graph.activePlan).flatMap((graph) => [
+        `## ${graph.title}`, ...graph.activePlan.steps.map((step) => `${step.stepNo}. ${state.concepts[step.conceptId]?.name} · ${step.action} · ${step.estMinutes} min`),
+      ])],
+    'mistakes.md': [`# ${state.title} · 错题`, '', `档案修订 ${state.revision}`, '',
+      ...state.mistakes.filter((item) => !item.isDemo && item.status !== 'resolved').map((item) => `- ${item.question || item.topic || item.id} — ${item.gap}`)],
+  };
+  const failures = [];
+  for (const [file, lines] of Object.entries(views)) {
+    try { writeFileAtomic(path.join(dir, file), lines.join('\n') + '\n'); }
+    catch (error) { failures.push(`${file}: ${error.code || error.message}`); }
+  }
+  return failures;
+}
+
+export function refreshSubjectMarkdown(home, slug, { today } = {}) {
+  return withSubjectLock(home, slug, (dir) => {
+    const state = loadState(home, slug, today);
+    if (!state) throw new Error(`Subject not found: ${slug}`);
+    return refreshDerived(dir, state, todayIso(today));
+  });
+}
+
+function evidenceText(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(evidenceText).join('\n');
+  if (value && typeof value === 'object') return Object.entries(value)
+    .filter(([key]) => !['id', 'slug', 'svg', 'miniSvg', 'learnerSvg', 'correctedSvg'].includes(key))
+    .map(([, entry]) => evidenceText(entry)).join('\n');
+  return '';
+}
+
+export function commitStudioTransaction(home, slug, tx) {
+  const clean = assertValidSlug(slug);
+  const date = tx.today ? validatedDate(tx.today, 'today') : todayIso();
+  const now = new Date().toISOString();
+  return withSubjectLock(home, clean, (dir) => {
+    const existing = loadState(home, clean, date);
+    const operationId = tx.operationId == null ? '' : recordKey(tx.operationId, 'operationId');
+    if (operationId && Object.hasOwn(existing?.operations || {}, operationId)) return existing.operations[operationId];
+    const baseRevision = existing?.revision || 0;
+    if (tx.expectedRevision != null && tx.expectedRevision !== baseRevision) {
+      throw new Error(`Revision conflict: expected ${tx.expectedRevision}, current ${baseRevision}`);
+    }
+    if (!existing && !tx.subjectInit) throw new Error(`Subject not found: ${clean}. Supply subjectInit.`);
+    const state = existing || newState(clean, tx.subjectInit, date);
+    const timestamp = `${date}${now.slice(10)}`;
+    const revision = baseRevision + 1;
+    const touched = new Set();
+    const stagedPages = new Map();
+    const basePageIndex = { ...state.pageIndex };
+    const files = new Map();
+    const get = (id) => stagedPages.get(id) || readIndexedPage(dir, state, id);
+    const lint = [];
+    const milestones = { pageId: '', graphId: '', marginNoteId: '', conceptId: '', planId: '', itemId: '', noteFile: '' };
+    const fileSuffix = `${revision}-${crypto.randomUUID()}.v3`;
+    if (tx.subjectInit && existing) {
+      for (const key of ['title', 'mode', 'goal', 'deadline', 'outline', 'sources']) {
+        if (tx.subjectInit[key] !== undefined) state[key] = tx.subjectInit[key];
+      }
+    }
+    for (const update of tx.memoryUpdates || []) if (update.name || update.topic) putConcept(state, update, date);
+    if (tx.graphDraft) milestones.graphId = applyGraphDraft(state, tx.graphDraft, date, timestamp, touched);
+    if (tx.commitGraph) {
+      const graphId = tx.commitGraph.graphId;
+      if (milestones.graphId && milestones.graphId !== graphId) throw new Error('graphDraft and commitGraph must target the same graph');
+      publishDraft(state, graphId, touched);
+      milestones.graphId = graphId;
+    }
+    if (tx.previousMicroCheckUpdate) {
+      const update = tx.previousMicroCheckUpdate;
+      const pageId = update.pageId || state.activePageId;
+      stagedPages.set(pageId, applyMicroCheck(state, get(pageId), update, date, timestamp));
+    }
+    if (tx.page) {
+      const input = tx.page;
+      const old = input.id ? get(input.id) : null;
+      if (!tx[legacyPageInput] && (!old || input.kind) && !PAGE_KINDS.has(input.kind)) throw new Error('Unsupported page kind');
+      if (!old && !text(input.title)) throw new Error('Page title is required');
+      const id = old?.id || recordKey(input.id || generateId('p'), 'pageId');
+      const page = buildPage(clean, input, date, id, old, timestamp);
+      page.conceptIds = input.conceptIds || input.conceptId || input.topic ? associationIds(state, input) : old?.conceptIds || [];
+      if (!page.conceptIds.length) throw new Error('Page requires conceptIds');
+      page.graphId = input.graphId ?? old?.graphId ?? state.activeGraphId;
+      if (page.graphId && !Object.hasOwn(state.dependencyGraphs, page.graphId)) throw new Error(`Unknown page graph: ${page.graphId}`);
+      if (page.parentPageId && (page.parentPageId === id || !get(page.parentPageId))) throw new Error(`Invalid parent page: ${page.parentPageId}`);
+      if (!tx[legacyPageInput]) validatePage(page, old);
+      else if (input.savedModelId && page.retell) page.retell = { ...page.retell, savedModelId: input.savedModelId };
+      stagedPages.set(id, page);
+      state.activePageId = id;
+      state.traceStack = page.stack;
+      for (const conceptId of page.conceptIds) {
+        const record = state.learningRecords[conceptId];
+        record.exposure.pageIds = unique([...record.exposure.pageIds, id]);
+      }
+      milestones.pageId = id;
+    }
+    if (tx.marginNote) {
+      const { targetPageId, conceptId, term, explanation, anchorText, miniSvg, expandedPageId } = tx.marginNote;
+      const old = get(targetPageId);
+      if (!old || !text(term) || !text(explanation)) throw new Error('Margin note requires an existing target page, term and explanation');
+      if (expandedPageId && !get(expandedPageId)) throw new Error(`Unknown expanded page: ${expandedPageId}`);
+      const id = recordKey(tx.marginNote.id || generateId('n'), 'noteId');
+      const note = { ...tx.marginNote, id, conceptId: conceptId ? requireConcept(state, conceptId) : resolveConceptId(state, term),
+        term: text(term), explanation: normalizeEscapedNewlines(text(explanation)), anchorText: text(anchorText),
+        miniSvg: sanitizeSvg(miniSvg || ''), expandedPageId: expandedPageId || '', pagination: tx.marginNote.pagination, createdAt: timestamp };
+      const notes = [...(old.marginNotes || [])];
+      const index = notes.findIndex((entry) => entry.id === id);
+      if (index < 0) notes.push(note);
+      else notes[index] = note;
+      stagedPages.set(old.id, { ...old, updatedAt: timestamp, marginNotes: notes });
+      milestones.marginNoteId = id;
+    }
+    for (const [id, page] of stagedPages) {
+      page.pageRevision = revision;
+      const file = `pages/${id}.${fileSuffix}.json`;
+      state.pageIndex[id] = { ...pageRef(page), file, pageRevision: revision };
+      files.set(file, JSON.stringify(page, null, 2) + '\n');
+    }
+    for (const update of tx.memoryUpdates || []) {
+      if (update.pageId && !state.pageIndex[recordKey(update.pageId, 'pageId')]) throw new Error(`Unknown memory source page: ${update.pageId}`);
+      applyMemoryUpdate(state, update, date, timestamp);
+    }
+    if (tx.discoveredDependencies?.length) {
+      const discoveries = tx.discoveredDependencies.map((input) => {
+        const anchor = input.sourceAnchor;
+        const quote = text(anchor?.quote).replace(/\s+/gu, ' ');
+        let page = anchor?.pageId ? get(anchor.pageId) : null;
+        if (anchor?.pageId && !page) throw new Error(`Unknown discovery source page: ${anchor.pageId}`);
+        if (anchor?.pageRevision != null && page?.pageRevision !== anchor.pageRevision) {
+          const ref = basePageIndex[anchor.pageId];
+          if (!ref || (ref.pageRevision || 0) !== anchor.pageRevision) throw new Error(`Stale discovery source page: ${anchor.pageId}`);
+          // Read the immutable source visible at the start of this transaction.
+          page = readJsonStrict(assertInside(dir, path.join(dir, ref.file)));
+        }
+        const targetGraph = input.graphId || state.activeGraphId;
+        const source = anchor?.noteId ? page?.marginNotes?.find((note) => note.id === anchor.noteId) : page;
+        const evidence = page && (!page.graphId || page.graphId === targetGraph) ? evidenceText(source).replace(/\s+/gu, ' ') : '';
+        const matched = Boolean(quote && evidence.includes(quote));
+        if (!matched && input.kind && input.kind !== 'candidate') lint.push(`Unverified discovery quote for ${input.dependentId}: stored as candidate.`);
+        return { ...input, grounded: matched };
+      });
+      applyDiscoveries(state, discoveries, date, timestamp, touched);
+    }
+    if (tx.candidateDecision) applyCandidateDecision(state, tx.candidateDecision, touched);
+    for (const graphId of touched) {
+      const graph = state.dependencyGraphs[graphId];
+      lint.push(...validateDependencyGraph(graph, state.concepts, { complete: graph.status === 'published' }));
+      graph.graphRevision++;
+      graph.updatedAt = timestamp;
+      graph.activePlan = null;
+      milestones.graphId ||= graphId;
+      const pending = graph.edges.filter((edge) => edge.status === 'candidate').length;
+      if (pending) lint.push(`${graphId}: ${pending} candidate dependencies awaiting confirmation.`);
+    }
+    for (const card of tx.flashcards || []) upsertCard(state, card, date);
+    for (const mistake of tx.mistakes || []) putMistake(state, mistake, date, timestamp, get);
+    for (const itemId of tx.resolveMistakeIds || []) applyReview(state, { itemId, kind: 'mistake', outcome: 'resolved' }, date, timestamp);
+    if (tx.review) milestones.itemId = applyReview(state, tx.review, date, timestamp).id || tx.review.itemId;
+    if (tx.calibration) milestones.conceptId = applyCalibration(state, tx.calibration, date, timestamp);
+    if (tx.detailNote) {
+      const note = tx.detailNote;
+      const ids = associationIds(state, note);
+      if (ids.length !== 1 || ['essence', 'definition', 'derivation', 'boundary'].some((key) => !text(note[key]))) {
+        throw new Error('Detail note requires one conceptId, essence, definition, derivation and boundary');
+      }
+      const id = ids[0];
+      const file = `notes/${id}.${fileSuffix}.md`;
+      state.noteIndex[id] = { file, conceptId: id, updatedAt: timestamp };
+      files.set(file, noteMarkdown(note, state.concepts[id].name, date));
+      milestones.noteFile = file;
+    }
+    if (tx.studyPlan) {
+      milestones.graphId = applyStudyPlan(state, tx.studyPlan, date, timestamp, baseRevision);
+      milestones.planId = state.dependencyGraphs[milestones.graphId].activePlan.planId;
+    }
+    state.revision = revision;
+    state.updatedAt = timestamp;
+    const result = { slug: clean, schemaVersion: 3, revision, operationId, ...milestones,
+      activePageId: state.activePageId, activeGraphId: state.activeGraphId, warnings: unique(lint) };
+    if (operationId) state.operations[operationId] = result;
+    writeTransaction(dir, state, files);
+    try {
+      const failures = refreshDerived(dir, state, date);
+      if (failures.length) console.error(`Omni-Learn revision ${revision} committed; Markdown refresh failed: ${failures.join(', ')}`);
+    } catch (error) {
+      console.error(`Omni-Learn revision ${revision} committed; Markdown refresh failed: ${error.message}`);
+    }
+    return result;
+  });
+}
+
+export function initSubject(home, input, today) {
+  const date = today || input.today;
+  commitStudioTransaction(home, input.slug, { subjectInit: input, today: date });
+  return loadState(home, input.slug, date);
+}
+
+export function calibrateConcept(home, slug, conceptId, status, { reviewAfter, note, today, operationId, expectedRevision } = {}) {
+  return commitStudioTransaction(home, slug, { calibration: { conceptId, status, reviewAfter, note }, today, operationId, expectedRevision });
+}
+
+export function reviewItem(home, slug, kind, itemId, outcome, options = {}) {
+  return commitStudioTransaction(home, slug, { ...options, review: { kind, itemId, outcome, note: options.note } });
+}
+
+export function reviewMistake(home, slug, itemId, outcome, options) {
+  if (typeof outcome === 'object') return reviewItem(home, slug, 'mistake', itemId, outcome.outcome, outcome);
+  return reviewItem(home, slug, 'mistake', itemId, outcome, typeof options === 'string' ? { today: options } : options);
+}
+
+export function listSubjects(home, today) {
+  if (!fs.existsSync(home)) return [];
+  return fs.readdirSync(home, { withFileTypes: true }).filter((item) => item.isDirectory() && SLUG_RE.test(item.name))
+    .flatMap(({ name: slug }) => {
+      const state = loadState(home, slug, today);
+      if (!state) return [];
+      return [{ slug, title: state.title, mode: state.mode, goal: state.goal, deadline: state.deadline,
+        updatedAt: state.updatedAt, revision: state.revision, conceptCount: Object.keys(state.concepts).length,
+        graphCount: Object.keys(state.dependencyGraphs).length, pageCount: Object.keys(state.pageIndex).length,
+        activeGraphId: state.activeGraphId, activePageId: state.activePageId }];
+    }).sort((a, b) => text(b.updatedAt).localeCompare(text(a.updatedAt)) || a.slug.localeCompare(b.slug));
+}
+
+export function getWorkspaceRevision(home, slug, today) {
+  const state = slug ? loadState(home, slug, today) : null;
+  return { revision: state?.revision ?? 0, slug: slug || '', activePageId: state?.activePageId || '', activeGraphId: state?.activeGraphId || '' };
+}
+
+export function projectConceptStatuses(state, today) {
+  return Object.fromEntries(Object.keys(state.concepts).map((id) => [id, computeConceptStatus(id, state, today)]));
+}
+
+export function projectUnifiedReviewQueue(state, { filter = 'due', today } = {}) {
+  const date = todayIso(today);
+  if (!['due', 'all', 'flashcard', 'mistake', 'concept'].includes(filter)) throw new Error(`Invalid review filter: ${filter}`);
+  const statuses = projectConceptStatuses(state, date);
+  const compare = (a, b) => Number(b.due) - Number(a.due) || b.urgency - a.urgency || a.dueAt.localeCompare(b.dueAt) || a.itemId.localeCompare(b.itemId);
+  const entries = [
+    ...state.flashcards.filter((item) => !item.isDemo && item.status !== 'resolved' && text(item.front) && text(item.back)).map((item) => ({ kind: 'flashcard', item })),
+    ...state.mistakes.filter((item) => !item.isDemo && item.status !== 'resolved' && text(item.question || item.gap) && text(item.fix)).map((item) => ({ kind: 'mistake', item })),
+  ].map(({ kind, item }) => {
+    const ids = unique((item.conceptIds || []).map((id) => canonicalConceptId(state, id)).filter(Boolean));
+    const dueAt = item.nextReviewAt || date;
+    const hasRealRecall = item.reps > 0 || item.lapses > 0;
+    return { kind, itemId: item.id, conceptIds: ids, item, dueAt, due: dueAt <= date,
+      urgency: (kind === 'mistake' ? 30 : hasRealRecall ? 15 : 5) + Math.min(30, daysBetweenIso(dueAt, date)) +
+        (ids.some((id) => statuses[id].status === 'review') ? 8 : 0),
+      retrievability: hasRealRecall ? computeRetrievability(item, date) : null };
+  });
+  const reviewConcepts = [];
+  for (const [id, status] of Object.entries(statuses)) {
+    if (status.status !== 'review') continue;
+    const hasDueCard = entries.some((entry) => entry.due && entry.conceptIds.includes(id));
+    if (!hasDueCard) {
+      reviewConcepts.push({
+        conceptId: id,
+        name: state.concepts[id]?.name || id,
+        reasonCode: status.reasonCode,
+        reasonDetail: status.reasonDetail,
+        retrievability: status.retrievability,
+      });
+    }
+  }
+  const items = entries.filter((entry) => filter === 'all' || filter === 'due' && entry.due || entry.kind === filter).sort(compare);
+  const completedToday = state.reviewEvents.filter((event) => event.date === date && ['good', 'again'].includes(event.outcome)).length;
+  const flashcardEntries = entries.filter((entry) => entry.kind === 'flashcard');
+  const mistakeEntries = entries.filter((entry) => entry.kind === 'mistake');
+  return {
+    date, filter,
+    total: entries.length,
+    filteredTotal: items.length,
+    dueCount: entries.filter((entry) => entry.due).length,
+    flashcardCount: flashcardEntries.length,
+    flashcardDueCount: flashcardEntries.filter((entry) => entry.due).length,
+    mistakeCount: mistakeEntries.length,
+    mistakeDueCount: mistakeEntries.filter((entry) => entry.due).length,
+    completedToday, items, reviewConcepts,
+  };
+}
+
+export function getUnifiedReviewQueue(home, slug, options = {}) {
+  const state = loadState(home, slug, options.today);
+  if (!state) throw new Error(`Subject not found: ${slug}`);
+  return projectUnifiedReviewQueue(state, options);
+}
+
+export function getWarmupPack(home, slug, today, state = loadState(home, slug, today)) {
+  if (typeof today === 'object' && today) return legacyWarmup(home, slug, today, state);
+  if (!state) return { date: todayIso(today), totalDue: 0, completedToday: 0, items: [] };
+  const queue = projectUnifiedReviewQueue(state, { today });
+  return { date: queue.date, totalDue: queue.dueCount, completedToday: queue.completedToday, items: queue.items.slice(0, 5) };
+}
+
+export function resetSubjectForV3FreshStart(home, slug, { today } = {}) {
+  return withSubjectLock(home, slug, (dir) => {
+    const state = loadState(home, slug, today);
+    if (!state) throw new Error(`Subject not found: ${slug}`);
+    const root = fs.realpathSync(home);
+    const subject = fs.realpathSync(dir);
+    if (path.relative(root, subject) !== assertValidSlug(slug)) throw new Error('Fresh start requires a directly contained subject directory');
+    const targets = ['pages', 'exports', 'notes', 'models.json'].map((name) => assertInside(subject, path.join(subject, name)));
+    for (const target of targets) {
+      const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+      if (stat && (stat.isSymbolicLink() || fs.realpathSync(target) !== target)) throw new Error(`Refusing redirected reset target: ${target}`);
+    }
+    state.pageIndex = dictionary();
+    state.noteIndex = dictionary();
+    state.dependencyGraphs = dictionary();
+    state.operations = dictionary();
+    state.activePageId = '';
+    state.activeGraphId = '';
+    state.traceStack = [];
+    state.revision++;
+    const date = todayIso(today);
+    state.updatedAt = date;
+    // Commit the empty index first. Physical cleanup cannot leave dangling page references.
+    writeTransaction(subject, state, new Map());
+    const warnings = [];
+    for (const target of targets) {
+      try { fs.rmSync(target, { recursive: true, force: true }); }
+      catch (error) { warnings.push(`${path.basename(target)}: ${error.code || error.message}`); }
+    }
+    return { slug, revision: state.revision, warnings: [...warnings, ...refreshDerived(subject, state, date)] };
+  });
+}
+
+// Compatibility for the in-repo v2 browser harness. The MCP service uses the v3 projections.
+function legacyTopics(state, today) {
+  return values(state.concepts).filter((concept) => concept.categories.length).map((concept) => {
+    const id = concept.id;
+    const record = state.learningRecords[id];
+    const status = computeConceptStatus(id, state, today);
+    const path = normalizePathSegments(concept.categories[0], '');
+    const citedPages = unique(record.mastery.attempts.map((attempt) => attempt.pageId).filter(Boolean));
+    return { topic: concept.name, path, module: path[0] || '', level: status.effectiveLevel,
+      pendingVerification: status.pendingVerification, notes: concept.summary, source: concept.source,
+      lastReviewedAt: day(record.memory.lastRecallAt), nextReviewAt: status.nextCheckAt, pageIds: citedPages.length ? citedPages : record.exposure.pageIds,
+      noteFile: state.noteIndex[id]?.file || '', evidence: record.mastery.attempts,
+      prerequisites: values(state.dependencyGraphs).flatMap((graph) => graph.edges.filter((edge) => requiredEdge(edge) && edge.dependentId === id)
+        .map((edge) => state.concepts[edge.prerequisiteId].name)) };
+  });
+}
+
+function legacyWarmup(home, slug, { today, maxCards = 3 }, state) {
+  const pack = getWarmupPack(home, slug, today, state);
+  const cards = pack.items.filter((entry) => entry.kind !== 'concept').slice(0, maxCards).map(({ kind, item, conceptIds }) => ({
+    ...item, kind, topic: item.topic || state.concepts[conceptIds[0]]?.name || '', front: item.front || item.question, back: item.back || item.fix,
+  }));
+  return { ...pack, cards, dailyGoal: 3, reviewedToday: pack.completedToday, dailyCompleted: pack.completedToday >= 3 };
+}
+
+export function getFullWorkspaceSnapshot(home, slug, today) {
+  const subjects = listSubjects(home, today);
+  const activeSlug = slug || subjects[0]?.slug || '';
+  const state = activeSlug ? loadState(home, activeSlug, today) : null;
+  const topicOf = (item) => item.topic || state?.concepts[item.conceptIds?.[0]]?.name || '';
+  const subject = state ? { ...state, topics: state.topics,
+    flashcards: state.flashcards.map((item) => ({ ...item, topic: topicOf(item) })),
+    mistakes: state.mistakes.map((item) => ({ ...item, topic: topicOf(item) })) } : null;
+  return { subjects, activeSlug, subject, revision: state?.revision || 0, today: todayIso(today),
+    activePage: state?.activePageId ? hydrateRoadmapPage(getPage(home, activeSlug, state.activePageId, state), subject) : null,
+    pages: state ? listPages(home, activeSlug, state) : [], detailNotes: state ? listDetailNotes(home, activeSlug, state) : [],
+    models: state ? listAllModels(home, activeSlug) : [], warmupPack: legacyWarmup(home, activeSlug, { today }, state) };
+}
+
+export function bumpWorkspaceRevision() {
+  // The transaction already persisted the revision.
+}
+
+export function upsertTopic(home, slug, input, today) {
+  const current = loadState(home, slug);
+  const priorId = resolveConceptId(current, input.topic);
+  const conceptId = priorId || generateId('c');
+  commitStudioTransaction(home, slug, { today, memoryUpdates: [{ ...input, categories: input.path || input.module ? [normalizePathSegments(input.path, input.module)] : undefined,
+    conceptId, summary: input.notes, level: input.level <= 2 ? input.level : undefined, exposure: input.level > 0 ? 'studied' : undefined,
+    [legacyPageInput]: input.evidence,
+    assessment: input.level >= 3 && input.evidence?.kind === 'retell' ? { attemptId: generateId('attempt'), kind: 'retell', status: 'passed', level: input.level,
+      evidence: input.evidence.note || 'Retell assessed in legacy harness' } : undefined, pageId: input.evidence?.pageId || undefined }],
+    calibration: priorId && !input.evidence && input.level != null ? { conceptId, status: input.level >= 3 ? 'solid' : input.level ? 'shallow' : 'unlearned',
+      [legacyPageInput]: input.level } : undefined });
+  return loadState(home, slug).topics.find((item) => item.topic === input.topic);
+}
+
+export function savePage(home, slug, input, today) {
+  const state = loadState(home, slug);
+  const existing = input.id && getPage(home, slug, input.id, state);
+  const topic = input.topic || existing?.topic || input.title;
+  const conceptId = resolveConceptId(state, topic);
+  const tx = { today, [legacyPageInput]: true, page: { ...input, topic },
+    memoryUpdates: !conceptId && topic ? [{ name: topic }] : [] };
+  const { pageId } = commitStudioTransaction(home, slug, tx);
+  return getPage(home, slug, pageId);
+}
+
+export function addMarginNote(home, slug, pageId, input, today) {
+  const { marginNoteId } = commitStudioTransaction(home, slug, { today, marginNote: { ...input, targetPageId: pageId } });
+  return getPage(home, slug, pageId).marginNotes.find((note) => note.id === marginNoteId);
+}
+
+export function addMistake(home, slug, input, today) {
+  const id = generateId('m');
+  commitStudioTransaction(home, slug, { today, mistakes: [{ ...input, id, question: input.question || input.topic }] });
+  const mistake = loadState(home, slug).mistakes.find((item) => item.id === id);
+  return { id, mistake };
+}
+
+export function upsertFlashcard(home, slug, input, today) {
+  return commitStudioTransaction(home, slug, { today, flashcards: [input] });
+}
+
+export function reviewFlashcard(home, slug, id, options) {
+  return reviewItem(home, slug, 'flashcard', id, options.outcome, options);
+}
+
+export function saveDetailNote(home, slug, input, today) {
+  return commitStudioTransaction(home, slug, { today, detailNote: input });
+}
+
+export function updatePageMicroCheck(home, slug, pageId, input, today) {
+  commitStudioTransaction(home, slug, { today, previousMicroCheckUpdate: { ...input, pageId } });
+  return getPage(home, slug, pageId);
+}
+
+export function setPageColorTag(home, slug, pageId, colorTag) {
+  return savePage(home, slug, { id: pageId, colorTag });
+}
+
+export function expandMarginNoteToPage(home, slug, pageId, noteId, today) {
+  const note = getPage(home, slug, pageId)?.marginNotes.find((item) => item.id === noteId);
+  if (!note) throw new Error(`Margin note not found: ${noteId}`);
+  if (note.expandedPageId) return { page: getPage(home, slug, note.expandedPageId) };
+  const id = generateId('p');
+  const { pageId: childId } = commitStudioTransaction(home, slug, { today, [legacyPageInput]: true,
+    memoryUpdates: [{ name: note.term }], page: { id, title: note.term, topic: note.term, kind: 'whiteboard', parentPageId: pageId,
+      summary: note.explanation, svg: note.miniSvg }, marginNote: { ...note, targetPageId: pageId, expandedPageId: id } });
+  return { page: getPage(home, slug, childId) };
+}
+
+export function saveMentalModel(home, slug, { sourcePageId }, today) {
+  const page = getPage(home, slug, sourcePageId);
+  if (!page?.retell?.correctedSvg) throw new Error('Retell diagram is required');
+  return savePage(home, slug, { id: sourcePageId, savedModelId: sourcePageId }, today).retell;
+}
+
+export function listAllModels(home, slug) {
+  const subjects = slug ? [{ slug }] : listSubjects(home);
+  return subjects.flatMap(({ slug }) => listPages(home, slug).filter(({ kind }) => kind === 'retell_diff').flatMap(({ id }) => {
+    const page = getPage(home, slug, id);
+    if (!page.retell?.savedModelId) return [];
+    return [{ id, slug, sourcePageId: id, title: page.retell.modelName || page.title, topic: page.topic, svg: page.retell.correctedSvg, createdAt: page.updatedAt }];
+  }));
 }
